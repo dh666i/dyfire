@@ -248,13 +248,20 @@ def build_studio_router(engine, auth, cipher):
         return {'deleted': True, 'id': task_id}
 
     @router.get('/api/studio/runs')
-    def runs(request: Request, page: int = Query(1,ge=1), q: str = Query('',max_length=100), status: str = '', day: date | None = None):
+    def runs(request: Request, page: int = Query(1,ge=1), q: str = Query('',max_length=100), status: str = '', day: date | None = None, account_id: str = '', task_id: str = '', run_id: str = ''):
         from spark_console.web.app import run_view_status, run_guidance, shanghai_time, RUN_STAGE_LABELS
         from spark_console.run_attempts import for_runs as attempts_for_runs
+        from spark_console.run_diagnostics import support_id
         from spark_console.run_events import for_runs as events_for_runs
         with session_scope(engine) as db:
             user,_ = auth.current(request,db)
             criteria=[SparkTask.owner_user_id==user.id]
+            if account_id:
+                criteria.append(SparkTask.douyin_account_id == account_id)
+            if task_id:
+                criteria.append(SparkTask.id == task_id)
+            if run_id:
+                criteria.append(TaskRun.id == run_id)
             if day is not None:
                 if day == date.min or day == date.max:
                     raise HTTPException(422, '记录日期超出范围')
@@ -278,10 +285,10 @@ def build_studio_router(engine, auth, cipher):
                     'stage': RUN_STAGE_LABELS.get(event.stage, event.stage),
                     'occurred_at': shanghai_time(event.occurred_at),
                     'detail': event.detail} for event in events.get(run.id, [])]
-            return {'total':total,'page':page,'pages':pages,'items':[{'id':run.id,'name':task.target_name,
+            return {'total':total,'page':page,'pages':pages,'items':[{'id':run.id,'taskId':task.id,'accountId':task.douyin_account_id,'name':task.target_name,
                 'time':shanghai_time(run.scheduled_for),'status':run.status,'label':run_view_status(run)['label'],
                 'stage':RUN_STAGE_LABELS.get(run.stage,run.stage),'guidance':run_guidance(run),
-                'error':run.error_summary,'kind':'续火花表情' if task.message_kind=='douyin_sticker' else '文字消息',
+                'error':run.error_summary,'error_code':run.error_code,'support_id':support_id(run),'kind':'续火花表情' if task.message_kind=='douyin_sticker' else '文字消息',
                 'attempts':[{'number': attempt.number, 'status': attempt.status,
                     'stage': RUN_STAGE_LABELS.get(attempt.stage, attempt.stage), 'reason': attempt.reason,
                     'started_at': shanghai_time(attempt.started_at),

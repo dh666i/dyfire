@@ -2,8 +2,10 @@
 import hashlib
 from urllib.parse import quote
 from datetime import datetime,timedelta,timezone
-from sqlalchemy import select
+from zoneinfo import ZoneInfo
+from sqlalchemy import select,func
 from spark_console.models import AuditEvent,DouyinAccount,DouyinContactIdentity,DouyinStreakMilestone,SparkTask,TaskRun,UserSubscription
+from spark_console.run_diagnostics import support_id
 
 INBOX_ACCOUNT_LIMIT = 100
 INBOX_READ_EVENT_LIMIT = 1000
@@ -11,16 +13,21 @@ INBOX_READ_EVENT_LIMIT = 1000
 def entries(db,user_id):
     since=datetime.now(timezone.utc)-timedelta(days=7)
     result=[]
-    def add(key,title,detail,url,at,tone='warning'):
-        result.append(dict(id=hashlib.sha256(key.encode()).hexdigest()[:36],title=title,detail=detail,url=url,at=at,tone=tone))
+    def add(key,title,detail,url,at,tone='warning',priority=3):
+        result.append(dict(id=hashlib.sha256(key.encode()).hexdigest()[:36],title=title,detail=detail,url=url,at=at,tone=tone,priority=priority))
     accounts=db.scalars(select(DouyinAccount).where(
         DouyinAccount.owner_user_id==user_id,
         DouyinAccount.validation_state.in_(('temporary','verification','invalid')),
     ).order_by(DouyinAccount.updated_at.desc(), DouyinAccount.id)
         .limit(INBOX_ACCOUNT_LIMIT)).all()
+    account_impacts=dict(db.execute(select(SparkTask.douyin_account_id,func.count(SparkTask.id)).where(
+        SparkTask.douyin_account_id.in_([a.id for a in accounts]),SparkTask.enabled.is_(True)
+    ).group_by(SparkTask.douyin_account_id)).all()) if accounts else {}
     for a in accounts:
         if a.validation_state in ('temporary','verification','invalid'):
-            add('account:'+a.id+':'+a.validation_state+':'+str(a.last_verified_at),a.display_name+' · '+{'temporary':'暂时无法确认','verification':'需要本人验证','invalid':'需要重新登录'}[a.validation_state],'相关任务等待账号恢复；不会自动尝试密码或验证码。','/accounts#account-'+a.id,a.updated_at)
+            label={'temporary':'暂时无法确认','verification':'需要本人验证','invalid':'需要重新登录'}[a.validation_state]
+            detail=f"{account_impacts.get(a.id,0)} 个启用任务受影响。相关计划等待账号恢复；系统不会代填密码或验证码。"
+            add('account:'+a.id+':'+a.validation_state+':'+str(a.last_verified_at),a.display_name+' · '+label,detail,'/accounts#account-'+quote(a.id,safe=''),a.updated_at,priority=0)
     events=db.scalars(select(AuditEvent).where(AuditEvent.actor_user_id==user_id,AuditEvent.action.like('account.health.%'),AuditEvent.created_at>=since).order_by(AuditEvent.created_at.desc()).limit(500)).all()
     previous={}; recovered={}
     for event in reversed(events):
@@ -35,16 +42,29 @@ def entries(db,user_id):
             DouyinAccount.id.in_(recovered_ids),
         )).all()
         for a in recovered_accounts:
-            e=recovered[a.id];add('recovered:'+str(e.id),a.display_name+' · 已恢复','账号已恢复正常，后续计划继续执行，不补发历史消息。','/accounts',e.created_at,'success')
-    rows=db.execute(select(TaskRun,SparkTask).join(SparkTask).where(SparkTask.owner_user_id==user_id,TaskRun.scheduled_for>=since,TaskRun.status.in_(['failed','submitted_unconfirmed'])).order_by(TaskRun.scheduled_for.desc()).limit(500)).all()
+            e=recovered[a.id];add('recovered:'+str(e.id),a.display_name+' · 已恢复','账号已恢复正常，后续计划继续执行，不补发历史消息。','/accounts#account-'+quote(a.id,safe=''),e.created_at,'success',priority=4)
+    rows=db.execute(select(TaskRun,SparkTask,DouyinAccount.display_name).select_from(TaskRun).join(SparkTask,SparkTask.id==TaskRun.task_id).outerjoin(DouyinAccount,DouyinAccount.id==SparkTask.douyin_account_id).where(SparkTask.owner_user_id==user_id,TaskRun.scheduled_for>=since,TaskRun.status.in_(['failed','submitted_unconfirmed'])).order_by(TaskRun.scheduled_for.desc()).limit(500)).all()
     groups={}
-    for run,task in rows:
+    for run,task,account_name in rows:
         key=(task.id,run.status)
-        if key not in groups:groups[key]=[run,task,0]
-        groups[key][2]+=1
-    for run,task,count in groups.values():
+        if key not in groups:groups[key]=[run,task,account_name,0]
+        groups[key][3]+=1
+    for run,task,account_name,count in groups.values():
         pending=run.status=='submitted_unconfirmed'
-        add('run:'+run.id,task.target_name+(' · 发送待确认' if pending else ' · 执行异常'),f'最近七天同类记录 {count} 条。'+('请先核对抖音聊天记录，不要直接重发。' if pending else '请查看执行详情与账号状态。'),'/runs?q='+quote(task.target_name),run.scheduled_for)
+        local_day=run.scheduled_for.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+        run_url=('/runs?'+
+            'run_id='+quote(run.id,safe='')+
+            '&task_id='+quote(task.id,safe='')+
+            '&account_id='+quote(task.douyin_account_id or '',safe='')+
+            '&day='+quote(local_day,safe='')+
+            '&status='+quote('submitted_unconfirmed' if pending else 'failed',safe='')+
+            '&q='+quote(task.target_name,safe=''))
+        account_label=(account_name+' · ') if account_name else ''
+        title=account_label+task.target_name+(' · 发送待确认' if pending else ' · 执行异常')
+        detail=f"{local_day} 北京时间 · 最近七天同类记录 {count} 条。"+('先查看这次执行明细并核对聊天记录，不要直接重发。' if pending else '打开这次执行明细查看失败原因和下一步。')
+        if pending:
+            run_url+='&support_id='+quote(support_id(run),safe='')
+        add('run:'+run.id,title,detail,run_url,run.scheduled_for,priority=1 if pending else 2)
     milestone_rows=db.execute(select(DouyinStreakMilestone,DouyinAccount,DouyinContactIdentity).join(
         DouyinAccount,DouyinAccount.id==DouyinStreakMilestone.account_id
     ).outerjoin(DouyinContactIdentity,(DouyinContactIdentity.account_id==DouyinStreakMilestone.account_id)&
@@ -66,10 +86,10 @@ def entries(db,user_id):
             detail=(f'抖音平台首次读取到 {milestone.days} 天；实际达到日期未知。' if observed
                     else f'抖音平台观测到火花天数跨过 {milestone.days} 天。')
             url='/studio?'+ 'account='+quote(account.id,safe='')+'&spark='+quote(milestone.sec_uid,safe='')
-            add(f'spark-milestone:{account.id}:{milestone.sec_uid}:{milestone.days}',title,detail,url,milestone.observed_at,'success')
+            add(f'spark-milestone:{account.id}:{milestone.sec_uid}:{milestone.days}',title,detail,url,milestone.observed_at,'success',priority=5)
     sub=db.get(UserSubscription,user_id)
     if sub and sub.valid_until and sub.valid_until.replace(tzinfo=timezone.utc)<datetime.now(timezone.utc)+timedelta(days=3):
-        add('expiry:'+sub.valid_until.isoformat(),'会员到期提醒','请查看有效期与额度；到期后保留 1 个好友任务，其余任务暂不执行。','/subscription',sub.valid_until)
+        add('expiry:'+sub.valid_until.isoformat(),'会员到期提醒','请查看有效期与额度；到期后保留 1 个好友任务，其余任务暂不执行。','/subscription',sub.valid_until,priority=6)
     notification_ids = [item['id'] for item in result]
     read = set()
     if notification_ids:
@@ -80,4 +100,6 @@ def entries(db,user_id):
             AuditEvent.resource_id.in_(notification_ids),
         ).order_by(AuditEvent.created_at.desc()).limit(INBOX_READ_EVENT_LIMIT)).all())
     for item in result:item['read']=item['id'] in read
-    return sorted(result,key=lambda e:(e['read'],-e['at'].replace(tzinfo=timezone.utc).timestamp()))
+    ordered=sorted(result,key=lambda e:(e['read'],e['priority'],-e['at'].replace(tzinfo=timezone.utc).timestamp()))
+    for item in ordered:item.pop('priority',None)
+    return ordered

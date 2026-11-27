@@ -1,5 +1,6 @@
 import {AnimatedDetails} from './ui-motion.jsx';
 import React,{useState} from 'react';
+import AccountPreflight from './account-preflight.jsx';
 
 export default function AccountLifecycle({account,csrf,api,confirmModal,onRefresh}) {
   const [busy,setBusy]=useState(false);const [notice,setNotice]=useState('');
@@ -12,5 +13,5 @@ export default function AccountLifecycle({account,csrf,api,confirmModal,onRefres
       setNotice(value.message);await onRefresh?.();
     }catch(error){setNotice(error.message)}finally{setBusy(false)}
   };
-  return <div className="account-lifecycle"><AnimatedDetails><summary>管理托管</summary><div><button type="button" disabled={busy} onClick={()=>perform(false)}>停止托管</button><button type="button" className="danger-text" disabled={busy} onClick={()=>perform(true)}>解除绑定</button></div></AnimatedDetails>{notice&&<small role="status">{notice}</small>}</div>;
+  return <div className="account-lifecycle"><AccountPreflight account={account} csrf={csrf} api={api} taskCount={account?.task_count||0}/><AnimatedDetails><summary>管理托管</summary><div><button type="button" disabled={busy} onClick={()=>perform(false)}>停止托管</button><button type="button" className="danger-text" disabled={busy} onClick={()=>perform(true)}>解除绑定</button></div></AnimatedDetails>{notice&&<small role="status">{notice}</small>}</div>;
 }

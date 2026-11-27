@@ -23,7 +23,7 @@ def fixture(tmp_path):
     with session_scope(engine) as db:
         user=User(username='probe-owner',password_hash='unused',must_change_password=False)
         db.add(user);db.flush()
-        account=DouyinAccount(owner_user_id=user.id,display_name='fixture',encrypted_cookies=sealed.ciphertext,cookie_nonce=sealed.nonce,cookie_version=1)
+        account=DouyinAccount(owner_user_id=user.id,display_name='fixture',encrypted_cookies=sealed.ciphertext,cookie_nonce=sealed.nonce,cookie_version=1,validation_state='valid')
         db.add(account);db.flush()
         db.add(DouyinAccountIdentity(account_id=account.id,douyin_user_id='123456'))
         task=SparkTask(owner_user_id=user.id,douyin_account_id=account.id,target_name='fixture-friend',send_time='09:30',message_template='fixture',next_run_at=utc_now()+timedelta(days=1))
@@ -119,3 +119,27 @@ def test_busy_lease_defers_probe_and_bad_run_is_validated_before_cooldown(fixtur
     async def reader(*args,**kwargs):raise AssertionError('busy account cannot be opened')
     assert not asyncio.run(probes.process(engine,cipher,reader))
     with session_scope(engine) as db:assert db.get(TaskProbe,identifier).status=='queued'
+
+
+def test_account_patrol_checks_one_bounded_batch_without_creating_runs(fixture):
+    engine,cipher,(user_id,account_id,first_task_id)=fixture
+    with session_scope(engine) as db:
+        user=db.get(User,user_id)
+        for index in range(2):
+            task=SparkTask(owner_user_id=user_id,douyin_account_id=account_id,target_name=f'friend-{index}',send_time=f'10:{index}0',message_template='fixture',next_run_at=utc_now()+timedelta(days=1))
+            db.add(task);db.flush();db.add(SparkTaskTargetIdentity(task_id=task.id,sec_uid=f'stable-{index}'))
+        row=probes.queue_account_patrol(db,user,account_id)
+        identifier=row.id
+        payload=json.loads(row.result_json)
+        assert payload['total']==3 and len(payload['targets'])==3 and not payload['cursor']
+    async def reader(raw,version,targets,*,expected_user_id):
+        assert len(targets)==3 and expected_user_id=='123456'
+        assert {item['sec_uid'] for item in targets}=={'stable-friend','stable-0','stable-1'}
+        return {'summary':'3 checked','items':[{'task_id':item['task_id'],'name':item['name'],'state':'ready','summary':'ready'} for item in targets]}
+    assert asyncio.run(probes.process(engine,cipher,reader))
+    with session_scope(engine) as db:
+        row=db.get(TaskProbe,identifier);result=json.loads(row.result_json)
+        assert row.kind=='patrol' and row.status=='succeeded', result
+        assert len(result['items'])==3 and result['has_more'] is False
+        assert db.get(AccountOperation,account_id) is None
+        assert len(list(db.scalars(select(TaskRun))))==0

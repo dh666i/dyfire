@@ -1,6 +1,6 @@
 import asyncio,json
 from datetime import timedelta,timezone
-from sqlalchemy import select,update,delete
+from sqlalchemy import select,update,delete,func
 from spark_console.models import (TaskProbe,SparkTask,SparkTaskTargetIdentity,TaskRun,DouyinAccount,DouyinAccountIdentity,User,AccountOperation,utc_now)
 from spark_console.db import session_scope
 from spark_console.services import NotFound,Conflict,ValidationError
@@ -35,6 +35,37 @@ def queue(db,user,task_id,*,run_id=None):
     return row
 
 
+def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10):
+    account=db.get(DouyinAccount,account_id)
+    if account is None or account.owner_user_id!=user.id:raise NotFound('抖音账号不存在')
+    if account.validation_state!='valid' or is_relogging(db,account.id):raise Conflict('账号需要先恢复正常登录状态')
+    active=db.scalar(select(TaskProbe.id).join(SparkTask,TaskProbe.task_id==SparkTask.id).where(
+        SparkTask.douyin_account_id==account.id,TaskProbe.status.in_(('queued','running'))).limit(1))
+    if active:raise Conflict('该账号已有自检或巡查正在等待或执行，请先查看结果')
+    criteria=[SparkTask.owner_user_id==user.id,SparkTask.douyin_account_id==account.id,SparkTask.enabled.is_(True)]
+    total=len(db.scalars(select(SparkTask.id).where(*criteria)).all())
+    batch_query=select(SparkTask).where(*criteria)
+    checked_before=0
+    if cursor:
+        batch_query=batch_query.where(SparkTask.id>cursor)
+        checked_before=db.scalar(select(func.count(SparkTask.id)).where(*criteria,SparkTask.id<=cursor)) or 0
+    batch=db.scalars(batch_query.order_by(SparkTask.id).limit(batch_size)).all()
+    if not batch:raise ValidationError('该账号没有待巡查的启用任务')
+    targets=[]
+    for task in batch:
+        binding=db.get(SparkTaskTargetIdentity,task.id)
+        targets.append({'task_id':task.id,'revision':task.updated_at.isoformat(),
+            'name':task.target_name,'sec_uid':binding.sec_uid if binding else '',
+            'kind':task.message_kind})
+    row=TaskProbe(task_id=batch[0].id,owner_id=user.id,actor_id=user.id,kind='patrol',
+        result_json=json.dumps({'revision':batch[0].updated_at.isoformat(),'targets':targets,
+            'cursor':cursor,'next_cursor':batch[-1].id,'total':total,'checked_before':checked_before,
+            'has_more':checked_before+len(batch)<total},ensure_ascii=False))
+    db.add(row);db.flush();AuditService(db).write(user.id,'account.preflight_requested','douyin_account',account.id,
+        detail=f'count={len(batch)},total={total}')
+    return row
+
+
 async def process(engine,cipher,reader=None):
     from spark_console.read_only_probe import inspect_task
     now=utc_now();raw=None;identifier=None;account_id=None
@@ -46,11 +77,13 @@ async def process(engine,cipher,reader=None):
         for row in candidates:
             task=db.get(SparkTask,row.task_id);account=db.get(DouyinAccount,task.douyin_account_id) if task and task.douyin_account_id else None
             user=db.get(User,row.owner_id)
-            if not task or not account or account.owner_user_id!=task.owner_user_id or not user or user.status!='active' or json.loads(row.result_json or '{}').get('revision')!=task.updated_at.isoformat():
+            payload=json.loads(row.result_json or '{}')
+            patrol_targets=payload.get('targets',[]) if row.kind=='patrol' else []
+            if not task or not account or account.owner_user_id!=task.owner_user_id or not user or user.status!='active' or (row.kind!='patrol' and payload.get('revision')!=task.updated_at.isoformat()) or (row.kind=='patrol' and not patrol_targets):
                 row.status='failed';row.finished_at=now;row.result_json=json.dumps({'summary':'任务或账号已变化，请重新发起自检'});return True
             imminent=db.scalar(select(SparkTask.id).where(SparkTask.douyin_account_id==account.id,SparkTask.enabled.is_(True),SparkTask.next_run_at<=now+timedelta(minutes=3)).limit(1))
-            if imminent or is_relogging(db,account.id):continue
-            if not acquire(db,account.id,row.id,'probe',now,180):continue
+            if (row.kind!='patrol' and imminent) or is_relogging(db,account.id):continue
+            if not acquire(db,account.id,row.id,'probe',now,240 if row.kind=='patrol' else 180):continue
             changed=db.execute(update(TaskProbe).where(TaskProbe.id==row.id,TaskProbe.status=='queued').values(status='running',started_at=now)).rowcount
             if not changed:release(db,account.id,row.id);return False
             break
@@ -72,14 +105,24 @@ async def process(engine,cipher,reader=None):
         task_revision=task.updated_at
         expected_uid=identity.douyin_user_id if identity else None
     try:
-        result=await asyncio.wait_for((reader or inspect_task)(raw,*args,message_id=msg_id,expected_user_id=expected_uid),timeout=150)
+        if row.kind=='patrol':
+            from spark_console.read_only_probe import inspect_account_tasks
+            result=await asyncio.wait_for((reader or inspect_account_tasks)(raw,account.cookie_version,payload.get('targets',[]),expected_user_id=expected_uid),timeout=210)
+        else:
+            result=await asyncio.wait_for((reader or inspect_task)(raw,*args,message_id=msg_id,expected_user_id=expected_uid),timeout=150)
         with session_scope(engine) as db:
             row=db.get(TaskProbe,identifier);account=db.get(DouyinAccount,account_id)
             if row is None or row.status!='running':return True
             lease=db.get(AccountOperation,account_id)
             task=db.get(SparkTask,row.task_id)
-            if not task or task.updated_at!=task_revision or not account or snapshot(account)!=expected or lease is None or lease.token!=identifier or lease.expires_at.replace(tzinfo=timezone.utc)<=utc_now():
+            revisions_match=all((candidate:=db.get(SparkTask,item['task_id'])) is not None and candidate.enabled and candidate.douyin_account_id==account_id for item in payload.get('targets',[]))
+            if not task or (row.kind!='patrol' and task.updated_at!=task_revision) or not revisions_match or not account or snapshot(account)!=expected or lease is None or lease.token!=identifier or lease.expires_at.replace(tzinfo=timezone.utc)<=utc_now():
                 result={'error_code':'context_changed','summary':'账号或操作已变化，自检结果未应用'}
+            if row.kind=='patrol':
+                checked=payload.get('checked_before',0)+len(payload.get('targets',[]))
+                result.update(cursor=payload.get('cursor',''),next_cursor=payload.get('next_cursor',''),
+                    total=payload.get('total',len(payload.get('targets',[]))),checked=checked,
+                    remaining=max(0,payload.get('total',checked)-checked),has_more=payload.get('has_more',False))
             if row.kind=='reconcile':
                 run=db.get(TaskRun,row.run_id)
                 if run and run.status=='submitted_unconfirmed' and msg_id and not result.get('error_code') and result.get('delivery')=='message_id_found' and result.get('checks',{}).get('identity') and result.get('checks',{}).get('stable_target'):

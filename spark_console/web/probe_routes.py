@@ -13,6 +13,20 @@ def build_probe_router(engine,auth):
     async def task_probe(request:Request,identifier:str):
         return await enqueue(request,identifier)
 
+    @router.post('/api/accounts/{identifier}/preflight')
+    async def account_preflight(request:Request,identifier:str):
+        try:values=await request.json()
+        except (ValueError,TypeError):raise HTTPException(400,'请求格式不正确') from None
+        if not isinstance(values,dict):raise HTTPException(400,'请求格式不正确')
+        cursor=values.get('cursor','')
+        if not isinstance(cursor,str) or len(cursor)>36:raise HTTPException(422,'巡查位置无效')
+        with session_scope(engine) as db:
+            user,session=auth.current(request,db);auth.csrf(session,values.get('csrf_token'))
+            try:row=probes.queue_account_patrol(db,user,identifier,cursor=cursor)
+            except NotFound as error:raise HTTPException(404,str(error)) from error
+            except (ValidationError,Conflict) as error:raise HTTPException(409,str(error)) from error
+            return probes.view(row)
+
     @router.post('/api/runs/{identifier}/reconcile')
     async def reconcile(request:Request,identifier:str):
         with session_scope(engine) as db:

@@ -42,7 +42,7 @@ class ProbeResponse(Response):
     id: str
     task_id: str
     run_id: str | None
-    kind: Literal['selfcheck','reconcile']
+    kind: Literal['selfcheck','reconcile','patrol']
     status: Literal['queued','running','succeeded','failed']
     result: dict | None
     status_url: str
