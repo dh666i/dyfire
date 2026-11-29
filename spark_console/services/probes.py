@@ -9,6 +9,21 @@ from spark_console.services.accounts import AccountService
 from spark_console.services.account_health import acquire,release,snapshot,is_relogging
 
 
+def patrol_revision(stamp):
+    # SQLite returns UTC timestamps without an offset after a reload.
+    return stamp.replace(tzinfo=timezone.utc).isoformat() if stamp.tzinfo is None else stamp.astimezone(timezone.utc).isoformat()
+
+
+def patrol_targets_current(db, account_id, targets):
+    ids = [item['task_id'] for item in targets]
+    rows = db.execute(select(SparkTask, SparkTaskTargetIdentity.sec_uid)
+                      .outerjoin(SparkTaskTargetIdentity, SparkTaskTargetIdentity.task_id == SparkTask.id)
+                      .where(SparkTask.id.in_(ids), SparkTask.enabled.is_(True),
+                             SparkTask.douyin_account_id == account_id))
+    current = {task.id: (patrol_revision(task.updated_at), uid or '') for task, uid in rows}
+    return all(current.get(item['task_id']) == (item['revision'], item['sec_uid']) for item in targets)
+
+
 def view(row):
     result=json.loads(row.result_json) if row.result_json and row.status not in ('queued','running') else None
     return {'id':row.id,'task_id':row.task_id,'run_id':row.run_id,'kind':row.kind,'status':row.status,'result':result,
@@ -24,7 +39,7 @@ def queue(db,user,task_id,*,run_id=None):
     if run_id:
         run=db.get(TaskRun,run_id)
         if run is None or run.task_id!=task.id or run.status!='submitted_unconfirmed':raise ValidationError('此记录无需结果核对')
-    recent=db.scalar(select(TaskProbe).where(TaskProbe.task_id==task.id,TaskProbe.run_id==run_id,TaskProbe.created_at>utc_now()-timedelta(minutes=2)).order_by(TaskProbe.created_at.desc()).limit(1))
+    recent=db.scalar(select(TaskProbe).where(TaskProbe.kind==('reconcile' if run_id else 'selfcheck'),TaskProbe.task_id==task.id,TaskProbe.run_id==run_id,TaskProbe.created_at>utc_now()-timedelta(minutes=2)).order_by(TaskProbe.created_at.desc()).limit(1))
     if recent:return recent
     active=db.scalar(select(TaskProbe.id).join(SparkTask,TaskProbe.task_id==SparkTask.id).where(
         SparkTask.douyin_account_id==account.id,TaskProbe.status.in_(('queued','running'))).limit(1))
@@ -43,7 +58,7 @@ def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10):
         SparkTask.douyin_account_id==account.id,TaskProbe.status.in_(('queued','running'))).limit(1))
     if active:raise Conflict('该账号已有自检或巡查正在等待或执行，请先查看结果')
     criteria=[SparkTask.owner_user_id==user.id,SparkTask.douyin_account_id==account.id,SparkTask.enabled.is_(True)]
-    total=len(db.scalars(select(SparkTask.id).where(*criteria)).all())
+    total=db.scalar(select(func.count()).select_from(SparkTask).where(*criteria))
     batch_query=select(SparkTask).where(*criteria)
     checked_before=0
     if cursor:
@@ -54,7 +69,7 @@ def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10):
     targets=[]
     for task in batch:
         binding=db.get(SparkTaskTargetIdentity,task.id)
-        targets.append({'task_id':task.id,'revision':task.updated_at.isoformat(),
+        targets.append({'task_id':task.id,'revision':patrol_revision(task.updated_at),
             'name':task.target_name,'sec_uid':binding.sec_uid if binding else '',
             'kind':task.message_kind})
     row=TaskProbe(task_id=batch[0].id,owner_id=user.id,actor_id=user.id,kind='patrol',
@@ -81,9 +96,13 @@ async def process(engine,cipher,reader=None):
             patrol_targets=payload.get('targets',[]) if row.kind=='patrol' else []
             if not task or not account or account.owner_user_id!=task.owner_user_id or not user or user.status!='active' or (row.kind!='patrol' and payload.get('revision')!=task.updated_at.isoformat()) or (row.kind=='patrol' and not patrol_targets):
                 row.status='failed';row.finished_at=now;row.result_json=json.dumps({'summary':'任务或账号已变化，请重新发起自检'});return True
-            imminent=db.scalar(select(SparkTask.id).where(SparkTask.douyin_account_id==account.id,SparkTask.enabled.is_(True),SparkTask.next_run_at<=now+timedelta(minutes=3)).limit(1))
-            if (row.kind!='patrol' and imminent) or is_relogging(db,account.id):continue
-            if not acquire(db,account.id,row.id,'probe',now,240 if row.kind=='patrol' else 180):continue
+            lease_seconds = 240 if row.kind == 'patrol' else 180
+            imminent=db.scalar(select(SparkTask.id).where(SparkTask.douyin_account_id==account.id,SparkTask.enabled.is_(True),SparkTask.next_run_at<=now+timedelta(seconds=lease_seconds)).limit(1))
+            if imminent or is_relogging(db,account.id):continue
+            if row.kind == 'patrol' and (account.validation_state != 'valid' or not patrol_targets_current(db,account.id,patrol_targets)):
+                row.status='failed';row.finished_at=now;row.result_json=json.dumps({'error_code':'context_changed','summary':'账号或任务已变化，请重新巡查'})
+                return True
+            if not acquire(db,account.id,row.id,'probe',now,lease_seconds):continue
             changed=db.execute(update(TaskProbe).where(TaskProbe.id==row.id,TaskProbe.status=='queued').values(status='running',started_at=now)).rowcount
             if not changed:release(db,account.id,row.id);return False
             break
@@ -115,7 +134,7 @@ async def process(engine,cipher,reader=None):
             if row is None or row.status!='running':return True
             lease=db.get(AccountOperation,account_id)
             task=db.get(SparkTask,row.task_id)
-            revisions_match=all((candidate:=db.get(SparkTask,item['task_id'])) is not None and candidate.enabled and candidate.douyin_account_id==account_id for item in payload.get('targets',[]))
+            revisions_match=row.kind!='patrol' or (account is not None and account.validation_state=='valid' and patrol_targets_current(db,account_id,patrol_targets))
             if not task or (row.kind!='patrol' and task.updated_at!=task_revision) or not revisions_match or not account or snapshot(account)!=expected or lease is None or lease.token!=identifier or lease.expires_at.replace(tzinfo=timezone.utc)<=utc_now():
                 result={'error_code':'context_changed','summary':'账号或操作已变化，自检结果未应用'}
             if row.kind=='patrol':

@@ -51,7 +51,10 @@ def entries(db,user_id):
         groups[key][3]+=1
     for run,task,account_name,count in groups.values():
         pending=run.status=='submitted_unconfirmed'
-        local_day=run.scheduled_for.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+        scheduled=run.scheduled_for
+        if scheduled.tzinfo is None:
+            scheduled=scheduled.replace(tzinfo=timezone.utc)
+        local_day=scheduled.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
         run_url=('/runs?'+
             'run_id='+quote(run.id,safe='')+
             '&task_id='+quote(task.id,safe='')+

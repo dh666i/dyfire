@@ -188,7 +188,8 @@
       "kind": {
         "enum": [
           "selfcheck",
-          "reconcile"
+          "reconcile",
+          "patrol"
         ],
         "title": "Kind",
         "type": "string"

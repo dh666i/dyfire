@@ -143,3 +143,27 @@ def test_account_patrol_checks_one_bounded_batch_without_creating_runs(fixture):
         assert len(result['items'])==3 and result['has_more'] is False
         assert db.get(AccountOperation,account_id) is None
         assert len(list(db.scalars(select(TaskRun))))==0
+
+
+def test_patrol_waits_for_due_send_and_discards_changes_during_check(fixture):
+    engine,cipher,(owner,account_id,task_id)=fixture
+    with session_scope(engine) as db:
+        db.get(SparkTask,task_id).next_run_at=utc_now()+timedelta(minutes=2)
+        identifier=probes.queue_account_patrol(db,db.get(User,owner),account_id).id
+    assert not asyncio.run(probes.process(engine,cipher))
+    with session_scope(engine) as db:
+        assert db.get(TaskProbe,identifier).status=='queued'
+        assert db.get(AccountOperation,account_id) is None
+        db.delete(db.get(TaskProbe,identifier))
+        db.get(SparkTask,task_id).next_run_at=utc_now()+timedelta(hours=2)
+        db.flush()
+        identifier=probes.queue_account_patrol(db,db.get(User,owner),account_id).id
+    async def inspect(*args,**kwargs):
+        with session_scope(engine) as db:
+            db.get(SparkTaskTargetIdentity,task_id).sec_uid='changed-friend'
+        return {'items':[{'task_id':task_id,'state':'ready'}]}
+    assert asyncio.run(probes.process(engine,cipher,inspect))
+    with session_scope(engine) as db:
+        row=db.get(TaskProbe,identifier)
+        assert row.status=='failed' and json.loads(row.result_json)['error_code']=='context_changed'
+        assert db.get(AccountOperation,account_id) is None
