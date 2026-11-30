@@ -8,6 +8,8 @@ RUN_STATUS_LABELS = {
     "retrying": "等待重试",
 }
 RUN_STAGE_LABELS = {
+    "user_skip": "手动跳过",
+    "reconciled": "已核实发送结果",
     "starting": "准备执行",
     "authenticating": "验证登录",
     "selecting_target": "查找好友",
@@ -48,6 +50,8 @@ MISS_ERROR_CODES = {
 def run_view_status(run) -> dict[str, str]:
     status = str(getattr(run, "status", "") or "")
     error_code = str(getattr(run, "error_code", "") or "")
+    if status == "skipped" and error_code == "user_skipped":
+        return {"label": "已手动跳过", "tone": "neutral", "kind": "skipped"}
     if status == "success":
         return {"label": "已发出", "tone": "good", "kind": "success"}
     if status == "submitted_unconfirmed" or error_code == "delivery_confirmation_unavailable":
@@ -75,6 +79,8 @@ def run_view_status(run) -> dict[str, str]:
 
 def run_guidance(run) -> dict[str, str] | None:
     code = str(getattr(run, "error_code", "") or "")
+    if code == "user_skipped":
+        return {"text": "这次计划已跳过，之后仍按任务的每日时间执行。", "action": "none"}
     from spark_console.health_retry import WINDOW
     window_minutes = int(WINDOW.total_seconds() // 60)
     submitted = getattr(run, "submitted_at", None) is not None or str(getattr(run, "status", "")) == "submitted_unconfirmed"

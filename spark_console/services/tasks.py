@@ -437,6 +437,8 @@ class TaskService:
         if run is None:
             raise NotFound("执行记录不存在")
         task = self.get_owned(owner_id, run.task_id)
+        if run.error_code == "user_skipped":
+            raise Conflict("这次计划已手动跳过，后续计划按原时间执行")
         if run.submitted_at is not None or run.status in (
             "success",
             "submitted_unconfirmed",
@@ -472,6 +474,39 @@ class TaskService:
         task.next_run_at = now
         self.audit.write(owner_id, "task.retry_requested", "task_run", run.id)
         return task
+
+    def skip_next(self, owner_id, task_id, expected, now):
+        from spark_console.scheduler import _utc, compute_next_run, finish_run
+
+        task = self.session.scalar(select(SparkTask).where(
+            SparkTask.id == task_id, SparkTask.owner_user_id == owner_id
+        ).with_for_update())
+        if task is None:
+            raise NotFound("任务不存在")
+        if expected.tzinfo is None:
+            raise ValidationError("请选择带有时区的计划时间")
+        expected = _utc(expected)
+        prior = self.session.scalar(select(TaskRun).where(
+            TaskRun.task_id == task.id, TaskRun.scheduled_for == expected
+        ))
+        if prior is not None:
+            if prior.status == "skipped" and prior.error_code == "user_skipped":
+                return task, prior
+            raise Conflict("这次计划已经开始或结束，请查看执行记录")
+        if (not task.enabled or not task.next_run_at or _utc(task.next_run_at) != expected
+                or expected <= _utc(now) or expected.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%H:%M") != task.send_time):
+            raise Conflict("计划已变化，请刷新任务后查看下一次时间")
+        if self.session.scalar(select(TaskRun.id).where(
+            TaskRun.task_id == task.id, TaskRun.status.in_(("running", "retrying"))
+        ).limit(1)):
+            raise Conflict("任务正在执行或等待重试，请先查看本次结果")
+        run = TaskRun(task_id=task.id, scheduled_for=expected, attempt=0)
+        self.session.add(run)
+        task.next_run_at = compute_next_run(task.send_time, expected)
+        self.session.flush()
+        finish_run(run, "skipped", "user_skip", now, "user_skipped", "用户跳过了这次计划")
+        self.audit.write(owner_id, "task.skip_once", "task_run", run.id)
+        return task, run
 
     def update_owned(
         self,
@@ -528,9 +563,16 @@ class TaskService:
             hour=hour, minute=minute, second=0, microsecond=0
         )
         if candidate <= local_now:
-            from datetime import timedelta
-
             candidate += timedelta(days=1)
+        next_at = candidate.astimezone(timezone.utc)
+        if schedule_identity_unchanged and task.next_run_at is not None:
+            skipped = self.session.scalar(select(TaskRun.id).where(
+                TaskRun.task_id == task.id, TaskRun.scheduled_for >= next_at,
+                TaskRun.scheduled_for < task.next_run_at,
+                TaskRun.error_code == "user_skipped",
+            ).limit(1))
+            if skipped:
+                next_at = task.next_run_at
         try:
             with self.session.begin_nested():
                 task.douyin_account_id = account.id
@@ -544,7 +586,7 @@ class TaskService:
                 task.send_time = send_time
                 task.message_template = message
                 task.message_kind = kind
-                task.next_run_at = candidate.astimezone(timezone.utc)
+                task.next_run_at = next_at
 
                 if stable_target:
                     if binding is None:

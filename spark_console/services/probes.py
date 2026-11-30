@@ -1,6 +1,7 @@
 import asyncio,json
 from datetime import timedelta,timezone
-from sqlalchemy import select,update,delete,func
+from uuid import uuid4
+from sqlalchemy import select,update,delete,func,or_,and_
 from spark_console.models import (TaskProbe,SparkTask,SparkTaskTargetIdentity,TaskRun,DouyinAccount,DouyinAccountIdentity,User,AccountOperation,utc_now)
 from spark_console.db import session_scope
 from spark_console.services import NotFound,Conflict,ValidationError
@@ -50,13 +51,63 @@ def queue(db,user,task_id,*,run_id=None):
     return row
 
 
-def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10):
+def _account_patrols(owner_id, account_id):
+    return select(TaskProbe).join(SparkTask,SparkTask.id==TaskProbe.task_id).where(
+        TaskProbe.kind=='patrol', TaskProbe.owner_id==owner_id, SparkTask.owner_user_id==owner_id,
+        or_(TaskProbe.patrol_account_id==account_id,and_(TaskProbe.patrol_account_id.is_(None),SparkTask.douyin_account_id==account_id)))
+
+
+def patrol_history(db,user,account_id):
     account=db.get(DouyinAccount,account_id)
+    if account is None or account.owner_user_id!=user.id:
+        raise NotFound('抖音账号不存在')
+    statement = _account_patrols(user.id, account_id)
+    latest = db.scalar(statement.order_by(TaskProbe.created_at.desc(),TaskProbe.id.desc()).limit(1))
+    if latest is None:
+        return {'latest':None,'items':[]}
+    batches = db.scalars(statement.where(TaskProbe.patrol_id==latest.patrol_id).order_by(
+        TaskProbe.created_at,TaskProbe.id)) if latest.patrol_id else [latest]
+    checked = {}
+    last_result = {}
+    timestamp = None
+    for batch in batches:
+        if batch.status != 'succeeded':
+            continue
+        last_result = json.loads(batch.result_json or '{}')
+        timestamp = batch.finished_at
+        for item in last_result.get('items', []):
+            if item.get('state')=='ready' and item.get('match')!='identity':
+                item = {**item,'state':'attention','summary':'历史巡查未记录匹配方式，请重新核对'}
+            checked[item['task_id']] = item
+    items=list(checked.values())
+    newest=view(latest)
+    # Older clients use the batch poll endpoint; this overview only needs its status.
+    newest.pop('result', None)
+    error=json.loads(latest.result_json or '{}').get('summary') if latest.status=='failed' else ''
+    return {'latest':newest,'patrol_id':latest.patrol_id,'items':items,'checked':len(items),
+            'checked_at':patrol_revision(timestamp) if timestamp else None,'error':error,
+            'remaining':last_result.get('remaining',0),'next_cursor':last_result.get('next_cursor','')}
+
+
+def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10,patrol_id=None):
+    account=db.scalar(select(DouyinAccount).where(DouyinAccount.id==account_id,DouyinAccount.owner_user_id==user.id).with_for_update())
     if account is None or account.owner_user_id!=user.id:raise NotFound('抖音账号不存在')
     if account.validation_state!='valid' or is_relogging(db,account.id):raise Conflict('账号需要先恢复正常登录状态')
     active=db.scalar(select(TaskProbe.id).join(SparkTask,TaskProbe.task_id==SparkTask.id).where(
         SparkTask.douyin_account_id==account.id,TaskProbe.status.in_(('queued','running'))).limit(1))
     if active:raise Conflict('该账号已有自检或巡查正在等待或执行，请先查看结果')
+    if cursor:
+        history=patrol_history(db,user,account_id)
+        if (not history.get('latest') or history['next_cursor']!=cursor or not history['remaining']
+                or (patrol_id and history['patrol_id']!=patrol_id)):
+            raise Conflict('巡查进度已变化，请刷新后继续')
+        patrol_id=history['patrol_id']
+        if not patrol_id:
+            previous = db.get(TaskProbe, history['latest']['id'])
+            patrol_id = previous.patrol_id = previous.id
+            previous.patrol_account_id = account.id
+    else:
+        patrol_id=str(uuid4())
     criteria=[SparkTask.owner_user_id==user.id,SparkTask.douyin_account_id==account.id,SparkTask.enabled.is_(True)]
     total=db.scalar(select(func.count()).select_from(SparkTask).where(*criteria))
     batch_query=select(SparkTask).where(*criteria)
@@ -73,6 +124,7 @@ def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10):
             'name':task.target_name,'sec_uid':binding.sec_uid if binding else '',
             'kind':task.message_kind})
     row=TaskProbe(task_id=batch[0].id,owner_id=user.id,actor_id=user.id,kind='patrol',
+        patrol_id=patrol_id,patrol_account_id=account.id,
         result_json=json.dumps({'revision':batch[0].updated_at.isoformat(),'targets':targets,
             'cursor':cursor,'next_cursor':batch[-1].id,'total':total,'checked_before':checked_before,
             'has_more':checked_before+len(batch)<total},ensure_ascii=False))

@@ -61,6 +61,10 @@ html .fire-main .task-row[data-feedback="error"] { background:color-mix(in srgb,
 .contact-selected-item>button svg { width:15px; height:15px; }
 @media(hover:hover) { .contact-selected-item>button:hover { background:var(--ui-row-hover); color:var(--state-danger); } }
 .run-recovery-link { margin-top:6px; align-self:start; }
+.heatmap-day-action { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px 12px; min-height:36px; }
+.heatmap-day-action a { font-size:12px; font-variant-numeric:tabular-nums; }
+.fire-heat-grid .fire-heat-day[aria-pressed="true"] { outline:1px solid var(--orange); outline-offset:1px; }
+@media (pointer:coarse) { .heatmap-day-action a { min-height:44px; display:inline-flex; align-items:center; } }
 .run-notice-focus { display:flex; align-items:center; gap:12px; margin:0 0 16px; padding:12px 14px; border:1px solid color-mix(in srgb,var(--orange) 28%,var(--ui-divider)); border-radius:12px; background:color-mix(in srgb,var(--orange) 7%,var(--ui-surface)); }
 .run-notice-focus>.grow { display:grid; gap:3px; min-width:0; }
 .run-notice-focus b { color:var(--ink-dark); font-size:13px; font-weight:500; }

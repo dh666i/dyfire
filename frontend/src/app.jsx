@@ -160,6 +160,18 @@ const previewRequested=import.meta.env.DEV&&(previewParams.has('preview')||sessi
 if(previewRequested){sessionStorage.setItem('dyfire-local-preview','1');if(previewParams.has('admin'))sessionStorage.setItem('dyfire-preview-role','admin');else if(previewParams.has('user'))sessionStorage.setItem('dyfire-preview-role','user');}
 const previewAdmin=previewRequested&&sessionStorage.getItem('dyfire-preview-role')==='admin';
 const previewTaskChanges=new Map();
+function readPreviewMap(key) {
+  if (!previewRequested) return new Map();
+  try { return new Map(JSON.parse(sessionStorage.getItem(key) || '[]')); }
+  catch { return new Map(); }
+}
+const previewPatrols=readPreviewMap('dyfire-preview-patrols');
+const previewSkipped=readPreviewMap('dyfire-preview-skipped');
+function previewNextSlot(time) {
+  const today=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'});
+  const slot=Date.parse(`${today}T${time}:00+08:00`);
+  return new Date(slot>Date.now()?slot:slot+86400000).toISOString();
+}
 const previewUserChanges=new Map();
 const previewMembershipChanges=new Map();
 const previewRemovedTasks=new Set();
@@ -180,11 +192,10 @@ function findPreviewSpark(accountId,uid) {
 }
 let previewScan = null;
 let previewCreatedTasks = [];
-let previewAttention = [{id:'preview-attention-1',title:'发送待确认 · 小林',detail:'请先核对抖音聊天记录，不要直接重发。',url:'/runs',at:'2026-09-28T09:45:00+08:00',tone:'warning',read:false}];
+let previewAttention = [{id:'preview-attention-1',title:'小林 · 已核实 · 已发出',detail:'已在原目标会话核对到这次发送。',url:'/runs?run_id=preview-run-4',at:previewDate(-.2),tone:'success',read:false}];
 
 function previewData() {
   const account = {id:'preview-account', name:'主账号', profile:{nickname:'火花用户'}, health:{state:'valid', label:'登录有效',checked_at:previewDate(-.03)}, validation_state:'valid'};
-  const activityDays = Array.from({length:365},(_,i)=>{const date=new Date();date.setHours(12,0,0,0);date.setDate(date.getDate()-(364-i));return {date:date.toISOString().slice(0,10),count:(i*7)%6};});
   const secondAccount = {id:'preview-account-2', name:'副账号', profile:{nickname:'备用火花'}, health:{state:'verification', label:'需要重新验证',blocked:true,checked_at:previewDate(-.05),reason:'请打开原账号页面，按抖音提示完成验证'}, validation_state:'verification'};
   const thirdAccount = {id:'preview-account-3', name:'测试账号', profile:{nickname:'小号'}, health:{state:'valid', label:'登录有效',checked_at:previewDate(-.03)}, validation_state:'valid'};
   const tasks = [
@@ -199,13 +210,29 @@ function previewData() {
     {id:'preview-run-1', name:'小琪', time:'今天 09:30', kind:'续火花表情', stage:'消息确认', status:'success', label:'已发出'},
     {id:'preview-run-2', name:'阿杰', time:'今天 12:20', kind:'续火花表情', stage:'消息确认', status:'success', label:'已发出'},
     {id:'preview-run-3', name:'郭琪', time:'今天 08:50', kind:'文字消息', stage:'账号复核', status:'failed', label:'未发出', error:'账号需要重新确认登录', guidance:{text:'请到抖音账号页完成验证。'}},
-    {id:'preview-run-4', name:'小林', time:'今天 09:45', kind:'续火花表情', stage:'账号复核', status:'submitted_unconfirmed', label:'待核实', error:'消息已进入发送步骤，暂未取得页面确认', attempts:[{number:1,stage:'消息确认',reason:'页面未返回确认信号'}]},
-    {id:'preview-run-5', name:'小雨', time:'今天 14:20', kind:'续火花表情', stage:'执行中', status:'running', label:'执行中'},
-    {id:'preview-run-6', name:'阿南', time:'昨天 19:00', kind:'文字消息', stage:'消息确认', status:'success', label:'已发出'},
+    {id:'preview-run-4', name:'小林', time:'今天 09:45', kind:'续火花表情', stage:'已核实', status:'success', label:'已发出', reconciled:true, attempts:[{number:1,stage:'消息确认',reason:'页面未返回确认信号'}]},
+    {id:'preview-run-5', name:'小雨', time:'今天 14:20', kind:'续火花表情', stage:'等待账号', status:'retrying', label:'等待重试',retry_at:previewDate(5/1440)},
+    {id:'preview-run-6', name:'阿南', time:'今天 19:00', kind:'文字消息', stage:'手动跳过', status:'skipped', label:'已手动跳过', error_code:'user_skipped'},
   ];
+  const todayKey=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'});
+  const todaySkips=[...previewSkipped.values()].filter(row=>new Date(row.slot).toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'})===todayKey);
+  const todayRuns=[...todaySkips,...runs.map((run,index)=>({...run,taskId:tasks[index].id,accountId:tasks[index].accountId}))];
+  const dayFormat = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai'});
+  const activityDays = Array.from({length:365},(_,i)=>({
+    date:dayFormat.format(Date.now()-(364-i)*86400000),
+    count:i===364?todayRuns.filter(run=>run.status==='success').length:(i*7)%6,
+  }));
+  const taskRows=[...previewCreatedTasks,...tasks].filter(task=>!previewRemovedTasks.has(task.id)).map(original=>{
+    const task={...original,...previewTaskChanges.get(original.id)};
+    let next=previewNextSlot(task.time);
+    while (previewSkipped.has(task.id+'@'+next)) next=new Date(Date.parse(next)+86400000).toISOString();
+    return {...task,next_run_at:next,spark:findPreviewSpark(task.accountId,task.sec_uid),
+      today_run:todayRuns.find(run=>run.taskId===task.id)??null};
+  });
   return {
     user:{name:'演示用户', role:previewAdmin?'admin':'user'}, csrf:'preview-csrf',
-    accounts:[account,secondAccount,thirdAccount], tasks:[...previewCreatedTasks,...tasks].filter(task=>!previewRemovedTasks.has(task.id)).map(task=>({...task,spark:findPreviewSpark(task.accountId,task.sec_uid),...previewTaskChanges.get(task.id)})), runs:runs.map((run,index)=>({...run,taskId:tasks[index].id,time:index===5?'今天 08:20':run.time})), recentRuns:runs.map((run,index)=>({id:run.id,target:run.name,owner:'演示用户',time:run.time,status:run.label,tone:run.status==='success'?'good':run.status==='running'?'warn':'danger'})),
+    accounts:[account,secondAccount,thirdAccount], tasks:taskRows, runs:todayRuns, runs_date:todayKey,
+    recentRuns:todayRuns.map(run=>({id:run.id,target:run.name,owner:'演示用户',time:run.time,status:run.label,tone:run.status==='success'?'good':run.status==='retrying'?'warn':'neutral'})),
     membership:{active:true, can_add_task:true, max_accounts:3, max_tasks:UNLIMITED_TASKS, task_limit_label:'不限好友任务', task_count:6, enabled_task_count:5, task_overage:0, days_remaining:27, valid_until:previewDate(27), status_label:'月度畅享 · 使用中'},
     plans:[{id:'monthly',name:'月度畅享',price_yuan:'5',duration_days:30,duration_label:'1 个月',billing_label:'月',max_accounts:1,max_tasks:UNLIMITED_TASKS,task_limit_label:'不限好友任务'},{id:'half_year',name:'半年畅享',price_yuan:'20',duration_days:180,duration_label:'6 个月',billing_label:'半年',max_accounts:1,max_tasks:UNLIMITED_TASKS,task_limit_label:'不限好友任务'}],
     activity:{period_days:365,total:activityDays.reduce((sum,day)=>sum+day.count,0),days:activityDays},
@@ -222,6 +249,31 @@ function previewData() {
 
 function mockApi(path, options={}) {
   const data = previewData();
+  const ownTask=path.match(/^\/api\/app\/tasks\/([^/]+)$/);
+  if(ownTask){const task=data.tasks.find(row=>row.id===ownTask[1]);return task?Promise.resolve(task):Promise.reject(new Error('任务不存在'))}
+  const patrol=path.match(/^\/api\/accounts\/([^/]+)\/preflight$/);
+  if(patrol){
+    if(options.method==='POST'){
+      const items=data.tasks.filter(task=>task.accountId===patrol[1]&&task.enabled).map((task,index)=>({
+        task_id:task.id,name:task.name,state:index===1?'attention':'ready',match:index===1?'name':'identity',
+        summary:index===1?'找到同名好友，请核对身份':'已确认好友身份，会话和输入入口可用',
+      }));
+      previewPatrols.set(patrol[1],{latest:{status:'succeeded'},checked_at:new Date().toISOString(),items});
+      sessionStorage.setItem('dyfire-preview-patrols',JSON.stringify([...previewPatrols]));
+    }
+    return Promise.resolve(previewPatrols.get(patrol[1])||{latest:null,items:[]});
+  }
+  const skip=path.match(/^\/api\/studio\/tasks\/([^/]+)\/skip-next$/);
+  if(skip&&options.method==='POST'){
+    const task=data.tasks.find(row=>row.id===skip[1]);
+    const slot=JSON.parse(options.body).scheduled_for;
+    if(!task||slot!==task.next_run_at) return Promise.reject(new Error('计划已变化，请重新查看'));
+    const next=new Date(Date.parse(slot)+86400000).toISOString();
+    previewSkipped.set(task.id+'@'+slot,{id:task.id+'@'+slot,taskId:task.id,accountId:task.accountId,name:task.name,slot,
+      time:slot,kind:task.kind,status:'skipped',label:'已手动跳过',stage:'手动跳过',error_code:'user_skipped'});
+    sessionStorage.setItem('dyfire-preview-skipped',JSON.stringify([...previewSkipped]));
+    return Promise.resolve({id:task.id,next_run_at:next,enabled:true});
+  }
   if(path.startsWith('/api/app/tasks?')){const params=new URLSearchParams(path.split('?')[1]);const items=data.tasks.filter(task=>!params.get('account_id')||task.accountId===params.get('account_id'));return Promise.resolve({items,pagination:{page:1,total:items.length,has_next:false,has_previous:false,pages:1}})}
   data.users=data.users.map(user=>({...user,...previewUserChanges.get(user.id)}));
   data.user.id=previewAdmin?'preview-user-2':'preview-user-1';
@@ -321,8 +373,13 @@ function mockApi(path, options={}) {
     const params = new URLSearchParams(path.split('?')[1]);
     const day = params.get('day'), status = params.get('status'), q = params.get('q') || '';
     const beijingDay = offset => new Date(Date.now() + offset * 86400000).toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'});
-    const history = [...data.runs.map(run=>({...run,day:beijingDay(0)})), {...data.runs[2], id:'preview-yesterday-failed', time:'昨天 08:50', day:beijingDay(-1)}];
-    const rows = history.filter(run=>(!day || run.day===day) && (!status || run.status===status) && run.name.includes(q));
+    const pastSuccess=data.activity.days.slice(0,-1).filter(item=>!day||item.date===day).reverse().flatMap(item=>
+      Array.from({length:item.count},(_,i)=>({...data.runs.find(run=>run.status==='success'),
+        id:`preview-${item.date}-${i}`,day:item.date,time:`${item.date} ${String(16-i).padStart(2,'0')}:30`,reconciled:false})));
+    const history = [...data.runs.map(run=>({...run,day:beijingDay(0)})), ...pastSuccess, {...data.runs.find(row=>row.status==='failed'), id:'preview-yesterday-failed', time:'昨天 08:50', day:beijingDay(-1)},
+      ...[...previewSkipped.values()].filter(row=>new Date(row.slot).toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'})!==beijingDay(0)).map(row=>({...row,day:new Date(row.slot).toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'})}))];
+    const rows = history.filter(run=>params.has('run_id')?run.id===params.get('run_id'):
+      (!day || run.day===day) && (!status || run.status===status) && run.name.includes(q) && (!params.get('task_id')||run.taskId===params.get('task_id')));
     const pages = Math.max(1,Math.ceil(rows.length/12)), page = Math.min(pages,Math.max(1,Number(params.get('page'))||1));
     return Promise.resolve({items:rows.slice((page-1)*12,page*12),total:rows.length,page,pages});
   }
@@ -700,7 +757,9 @@ function Dashboard({data,onRefresh}) {
   const tasks=asList(data?.tasks), accounts=asList(data?.accounts), runs=asList(data?.runs), membership=data.membership||{};
   const [supportOpen,setSupportOpen]=useState(false), [saved,setSaved]=useState(''), [editTask,setEditTask]=useState(null), [sparkTarget,setSparkTarget]=useState(null);
   const runByTaskId=new Map(); runs.forEach(run=>{if(run?.taskId&&!runByTaskId.has(run.taskId))runByTaskId.set(run.taskId,run)});
-  const friends=tasks.filter(task=>task.enabled||runByTaskId.has(task.id));
+  const friends=Array.isArray(data.home_tasks) ? data.home_tasks : tasks
+    .filter(task=>task.enabled||runByTaskId.has(task.id))
+    .sort((a,b)=>friendState(a,runByTaskId.get(a.id)).priority-friendState(b,runByTaskId.get(b.id)).priority);
   const create=()=>navigate(accounts.length?'/studio':'/accounts');
   return <div className="fire-home home-refined">
     <React.Suspense fallback={null}><AnnouncementInbox data={data}/></React.Suspense>
@@ -714,11 +773,29 @@ function Dashboard({data,onRefresh}) {
 }
 
 function friendState(task,last){
-  if(last?.status==='success')return {label:'已完成',tone:'good'};
-  if(last?.status==='failed')return {label:'失败',tone:'danger'};
-  if(last?.status==='submitted_unconfirmed')return {label:'待核实',tone:'warn'};
-  if(last?.status==='running'||last?.status==='retrying')return {label:'执行中',tone:'warn'};
-  return task?.enabled?{label:'待发送',tone:'warn'}:{label:'已暂停',tone:'neutral'};
+  const run=task?.today_run??last;
+  if(run?.status==='failed')return {label:run.label||'未发出',tone:'danger',priority:0};
+  if(run?.status==='submitted_unconfirmed')return {label:'待核实',tone:'warn',priority:0};
+  if(run?.status==='retrying')return {label:'等待重试',tone:'warn',priority:1,
+    time:run.retry_at?'预计 '+scheduleFirstRunLabel({next_run_at:run.retry_at}):'等待重新安排'};
+  if(run?.status==='running')return {label:'执行中',tone:'running',priority:2};
+  if(run?.status==='success')return {label:run.reconciled?'已核实 · 已发出':run.label||'已发出',tone:'good',priority:4};
+  if(run?.status==='skipped')return {label:run.label==='需要验证'?'已跳过 · 需验证':'今日已跳过',tone:'neutral',priority:run.label==='需要验证'?0:4,
+    time:run.error_code==='user_skipped'&&task.enabled&&task.next_run_at?'下次 '+scheduleFirstRunLabel(task):undefined};
+  if (!task?.enabled) return {label:'已暂停',tone:'neutral',priority:4};
+  const next = task.next_run_at && new Date(task.next_run_at);
+  if (next && Number.isFinite(next.getTime())) {
+    const day = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai'});
+    if (day.format(next)>day.format(Date.now())) {
+      return {label:'今日无发送',time:scheduleFirstRunLabel(task),tone:'neutral',priority:4};
+    }
+  }
+  return {label:'待发送',tone:'warn',priority:3};
+}
+
+function canSkipNext(task) {
+  return task.enabled && Date.parse(task.next_run_at)>Date.now() &&
+    !['running','retrying'].includes(task.today_run?.status);
 }
 
 function compactFriendSchedule(value, fallback) {
@@ -760,7 +837,7 @@ function FriendCard({task: t, last, state, onEdit, onStreak}) {
     <motion.span layoutId={reduced?undefined:`task-avatar-${t.id}`} className="fire-friend-avatar" transition={{duration:.32,ease:[.22,1,.36,1]}}>{t.avatar?<img src={t.avatar} alt=""/>:initial(t.name)}</motion.span>
     <span className="fire-friend-copy">
       <motion.b layoutId={reduced?undefined:`task-name-${t.id}`} transition={{duration:.32,ease:[.22,1,.36,1]}}>{displayName(t.name)}</motion.b>
-      <span className="fire-friend-meta"><time>{compactFriendSchedule(last?.time, t.time)}</time><Badge tone={state?.tone||'neutral'}>{state?.label||'待发送'}</Badge></span>
+      <span className="fire-friend-meta"><time>{state.time||compactFriendSchedule(t.today_run?.time||last?.time,t.time)}</time><Badge tone={state?.tone||'neutral'}>{state?.label||'待发送'}</Badge></span>
     </span>
   </>;
   if (onEdit) {
@@ -778,7 +855,7 @@ function FriendCard({task: t, last, state, onEdit, onStreak}) {
   );
 }
 
-function ContactPicker({open,onClose,account,data,onDone,releasedKeys=new Set(),selectionLimit=null,limitMessage='',onLimitReached}) {
+function ContactPicker({open,onClose,account,data,onDone,initialContacts,releasedKeys=new Set(),selectionLimit=null,limitMessage='',onLimitReached}) {
   const controllerRef=useRef(null);
   if(!controllerRef.current)controllerRef.current=createContactPickerController({request:api});
   const controller=controllerRef.current;
@@ -791,9 +868,9 @@ function ContactPicker({open,onClose,account,data,onDone,releasedKeys=new Set(),
   useEffect(()=>{
     if(!open||!account?.id){controller.close();return;}
     setQuery('');setSparkFilter('all');setSparkOrder('default');setSelectedOpen(false);
-    void controller.open(account.id,data?.csrf||'');
+    void controller.open(account.id,data?.csrf||'',initialContacts);
     return()=>controller.close();
-  },[open,account?.id,controller,data?.csrf]);
+  },[open,account?.id,controller,data?.csrf,initialContacts]);
   const {items,selected,loading,busy,error,page}=state;
   const selectedItems=controller.getSelectedItems();
   const existing=new Set(asList(data?.tasks).filter(t=>t?.accountId===account?.id).map(contactKey));
@@ -822,7 +899,7 @@ function ContactPicker({open,onClose,account,data,onDone,releasedKeys=new Set(),
     <footer className="drawer-foot contact-picker-footer">
       <div className="contact-picker-coverage" aria-live="polite"><b>{coverageLabel}</b><small>{busy==='sync'?'同步可能需要几分钟，关闭后可重新打开查看进度。':coverageHint}</small></div>
       {error&&<div className="contact-picker-error" role="alert"><span>{error}</span>{!items.length&&<button type="button" disabled={loading||Boolean(busy)} onClick={()=>controller.retry()}>重新加载</button>}</div>}
-      <div className="contact-picker-actions"><span>{selected.size} 位好友</span><Button type="button" variant="quiet" disabled={loading||Boolean(busy)} onClick={()=>controller.next()}>{actionLabel}</Button><Button type="button" disabled={!selected.size} onClick={()=>{onDone(controller.getSelectedItems());close()}}>完成选择</Button></div>
+      <div className="contact-picker-actions"><span>{selected.size} 位好友</span><Button type="button" variant="quiet" disabled={loading||Boolean(busy)} onClick={()=>controller.next()}>{actionLabel}</Button><Button type="button" disabled={!selected.size&&!initialContacts?.length} onClick={()=>{onDone(controller.getSelectedItems());close()}}>完成选择</Button></div>
     </footer>
   </ContactPanel>;
 }
@@ -935,6 +1012,14 @@ function Studio({data,onRefresh,preEditId,onEditClose}) {
     catch(error){if(error.name!=='AbortError'&&generation===read.generation)setTaskListError(error.message)}finally{if(generation===read.generation&&!controller.signal.aborted)setLoadingMoreTasks(false)}
   };
   const [editTask,setEditTask]=useState(()=>preEditId?tasks.find(t=>t?.id===preEditId)||null:null);
+  useEffect(()=>{
+    if (!preEditId) return;
+    const controller=new AbortController();
+    api(`/api/app/tasks/${encodeURIComponent(preEditId)}`,{signal:controller.signal})
+      .then(task=>{if(!controller.signal.aborted)setEditTask(task)})
+      .catch(error=>{if(!controller.signal.aborted)setTaskListError(error.message)});
+    return ()=>controller.abort();
+  },[preEditId]);
   const account=accounts.find(a=>a?.id===accountId);
   const taskLimit=membershipMaxTasks(membership);
   const enabledTaskCount=Number.isFinite(Number(membership?.enabled_task_count))
@@ -954,6 +1039,20 @@ function Studio({data,onRefresh,preEditId,onEditClose}) {
       ()=>api(`/api/studio/tasks/${task.id}/enabled`,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':data?.csrf},body:JSON.stringify({enabled:!task.enabled})}),
       ()=>{setTaskRows(rows=>rows.map(item=>item.id===task.id?{...item,enabled:!task.enabled}:item));void onRefresh?.();},
       task.enabled?'任务已暂停':'任务已恢复');
+  };
+  const skipNext=async task=>{
+    setOpenTaskMenu(null);
+    const expected=task.next_run_at;
+    if(!expected)return;
+    const when=scheduleFirstRunLabel({next_run_at:expected});
+    if(!await confirmModal({title:'只跳过下一次？',message:`${task.name} 的${when}（北京时间）将跳过，之后仍按每天 ${task.time} 执行。`,confirmLabel:'确认跳过'}))return;
+    await rowFeedback.run(task.id,
+      ()=>api(`/api/studio/tasks/${encodeURIComponent(task.id)}/skip-next`,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':data.csrf},body:JSON.stringify({scheduled_for:expected})}),
+      result=>{
+        setTaskRows(rows=>rows.map(item=>item.id===task.id?{...item,next_run_at:result.next_run_at}:item));
+        setSuccessToast(`本次已跳过，下次发送：${scheduleFirstRunLabel(result)}`);
+        void onRefresh?.();
+      },'本次已跳过');
   };
   const deleteTask=async task=>{
     if(!task?.id)return;
@@ -1006,7 +1105,7 @@ function Studio({data,onRefresh,preEditId,onEditClose}) {
       <FilterSummary items={[{key:'search',label:'好友',value:search,onRemove:()=>setSearch('')},{key:'state',label:'状态',value:filter==='all'?'':filter==='active'?'已启用':'已暂停',onRemove:()=>setFilter('all')}]} onClear={()=>{setSearch('');setFilter('all')}}/>
       {contextLoading&&shown.length>0&&<ReadStatus busy/>}
       {taskListError&&<div className="inline-feedback danger-text" role="alert">{taskListError}<Button variant="quiet" onClick={onRefresh}>重新读取</Button></div>}
-      {contextLoading&&!shown.length?<ListSkeleton label="正在读取此账号的任务…"/>:taskListError&&!shown.length?null:shown.length?<div className="task-table"><div className="table-head"><span>目标好友</span><span>发送时间</span><span>状态</span><span>操作</span></div><MotionList className="task-motion-list">{shown.map((task,index)=>{const name=displayName(task?.name,'未命名好友');const actionClass='icon-action';const menuOpen=openTaskMenu===task?.id;return <div id={`task-row-${task.id}`} className="task-row" data-feedback={rowFeedback.states[task.id]?.kind} aria-busy={rowFeedback.states[task.id]?.kind==='pending'||undefined} data-motion-state={task?.enabled?'enabled':'paused'} key={task?.id||`${name}-${index}`}><span className="person-cell"><motion.span layoutId={reduced?undefined:`task-avatar-${task.id}`} className="avatar" transition={{duration:.32,ease:[.22,1,.36,1]}}>{task?.avatar?<img src={task.avatar} alt=""/>:initial(name)}</motion.span><span><span className="person-name-line"><motion.b layoutId={reduced?undefined:`task-name-${task.id}`} transition={{duration:.32,ease:[.22,1,.36,1]}}>{name}</motion.b><SparkSummary inline spark={task.spark} name={name} onClick={()=>setSparkTarget(task)}/></span><small>{displayText(task?.kind,'续火花表情')}</small></span></span><time>{displayText(task?.time,'—')}<small>每天</small></time><span className="task-status"><Badge tone={task?.enabled?'good':'neutral'}>{task?.enabled?'已启用':'已暂停'}</Badge><small>{friendState(task,asList(data.runs).find(run=>run.taskId===task.id)).label}</small></span><span className="row-actions"><Button className={actionClass} variant="quiet" title="编辑任务" aria-label={`编辑 ${name}`} disabled={rowFeedback.states[task.id]?.kind==='pending'} onClick={()=>{setOpenTaskMenu(null);setEditTask(task)}}><ActionEditIcon/></Button><Button className={actionClass} variant="quiet" title={task?.enabled?'暂停任务':'恢复任务'} aria-label={`${task?.enabled?'暂停':'恢复'} ${name}`} onClick={()=>toggleTask(task)}>{task?.enabled?<ActionPauseIcon/>:<ActionPlayIcon/>}</Button><div className="task-row-menu"><RowActionMenu label={`${name} 更多操作`} open={menuOpen} onOpenChange={open=>setOpenTaskMenu(open?task.id:null)} triggerClassName="task-row-menu-btn" popupClassName="task-action-popup" keepMounted><TaskProbeAction taskId={task.id} csrf={data.csrf} label="运行前自检" menuItem/><RowActionItem className="row-menu-item is-danger" onClick={()=>deleteTask(task)}>删除任务</RowActionItem></RowActionMenu></div></span><RowFeedback value={rowFeedback.states[task.id]}/></div>})}</MotionList></div>:<Empty title={search||filter!=='all'?'没有匹配的任务':'还没有续火任务'} text={search||filter!=='all'?'调整搜索条件，或清除筛选查看全部任务。':'先选择账号和好友，创建第一条每日计划。'} action={search||filter!=='all'?<Button variant="quiet" onClick={()=>{setSearch('');setFilter('all')}}>清除筛选</Button>:null}/>}
+      {contextLoading&&!shown.length?<ListSkeleton label="正在读取此账号的任务…"/>:taskListError&&!shown.length?null:shown.length?<div className="task-table"><div className="table-head"><span>目标好友</span><span>发送时间</span><span>状态</span><span>操作</span></div><MotionList className="task-motion-list">{shown.map((task,index)=>{const name=displayName(task?.name,'未命名好友');const actionClass='icon-action';const menuOpen=openTaskMenu===task?.id;return <div id={`task-row-${task.id}`} className="task-row" data-feedback={rowFeedback.states[task.id]?.kind} aria-busy={rowFeedback.states[task.id]?.kind==='pending'||undefined} data-motion-state={task?.enabled?'enabled':'paused'} key={task?.id||`${name}-${index}`}><span className="person-cell"><motion.span layoutId={reduced?undefined:`task-avatar-${task.id}`} className="avatar" transition={{duration:.32,ease:[.22,1,.36,1]}}>{task?.avatar?<img src={task.avatar} alt=""/>:initial(name)}</motion.span><span><span className="person-name-line"><motion.b layoutId={reduced?undefined:`task-name-${task.id}`} transition={{duration:.32,ease:[.22,1,.36,1]}}>{name}</motion.b><SparkSummary inline spark={task.spark} name={name} onClick={()=>setSparkTarget(task)}/></span><small>{displayText(task?.kind,'续火花表情')}</small></span></span><time>{displayText(task?.time,'—')}<small>每天</small></time><span className="task-status"><Badge tone={task?.enabled?'good':'neutral'}>{task?.enabled?'已启用':'已暂停'}</Badge><small>{task.today_run?.status==='retrying'&&task.today_run.retry_at?'等待重试 · '+scheduleFirstRunLabel({next_run_at:task.today_run.retry_at}):friendState(task,asList(data.runs).find(run=>run.taskId===task.id)).label}</small></span><span className="row-actions"><Button className={actionClass} variant="quiet" title="编辑任务" aria-label={`编辑 ${name}`} disabled={rowFeedback.states[task.id]?.kind==='pending'} onClick={()=>{setOpenTaskMenu(null);setEditTask(task)}}><ActionEditIcon/></Button><Button className={actionClass} variant="quiet" title={task?.enabled?'暂停任务':'恢复任务'} aria-label={`${task?.enabled?'暂停':'恢复'} ${name}`} onClick={()=>toggleTask(task)}>{task?.enabled?<ActionPauseIcon/>:<ActionPlayIcon/>}</Button><div className="task-row-menu"><RowActionMenu label={`${name} 更多操作`} open={menuOpen} onOpenChange={open=>setOpenTaskMenu(open?task.id:null)} triggerClassName="task-row-menu-btn" popupClassName="task-action-popup" keepMounted>{canSkipNext(task)&&<RowActionItem className="row-menu-item" onClick={()=>skipNext(task)}>只跳过下一次</RowActionItem>}<TaskProbeAction taskId={task.id} csrf={data.csrf} label="运行前自检" menuItem/><RowActionItem className="row-menu-item is-danger" onClick={()=>deleteTask(task)}>删除任务</RowActionItem></RowActionMenu></div></span><RowFeedback value={rowFeedback.states[task.id]}/></div>})}</MotionList></div>:<Empty title={search||filter!=='all'?'没有匹配的任务':'还没有续火任务'} text={search||filter!=='all'?'调整搜索条件，或清除筛选查看全部任务。':'先选择账号和好友，创建第一条每日计划。'} action={search||filter!=='all'?<Button variant="quiet" onClick={()=>{setSearch('');setFilter('all')}}>清除筛选</Button>:null}/>}
       {taskPagination?.has_next&&<div className="setting-actions"><Button variant="quiet" disabled={loadingMoreTasks} onClick={loadMoreTasks}>{loadingMoreTasks?'正在加载…':`加载更多任务（已显示 ${tasks.length} / ${taskPagination.total}）`}</Button></div>}
     </section><Card className="composer-card" id="task-composer">
       <div className="section-head"><div><span className="eyebrow">NEW CONNECTION</span><h2>新建续火任务</h2></div></div>
@@ -1048,7 +1147,7 @@ function Studio({data,onRefresh,preEditId,onEditClose}) {
         </div>
       </form>
     </Card></div>
-    <ContactPicker open={picker} onClose={()=>setPicker(false)} account={account} data={data} releasedKeys={releasedKeys} selectionLimit={Number.isFinite(remainingTaskCapacity)?remainingTaskCapacity:null} limitMessage={remainingTaskCapacity===0?quotaMessage:''} onLimitReached={()=>setNotice(quotaMessage)} onDone={value=>{if(value)setFriends(value)}}/><TaskEditDrawer task={editTask} data={data} open={Boolean(editTask)} onClose={closeEdit} onRefresh={onRefresh} onSaved={(msg,id,patch)=>{setTaskRows(rows=>rows.map(row=>row.id===id?{...row,...patch}:row));rowFeedback.mark(id,msg);setSuccessToast(msg);flashTask(id)}}/><Toast message={successToast} onClose={closeSuccessToast}/><SparkDetail target={sparkTarget} onClose={()=>setSparkTarget(null)} request={api}/>
+    <ContactPicker open={picker} initialContacts={friends} onClose={()=>setPicker(false)} account={account} data={data} releasedKeys={releasedKeys} selectionLimit={Number.isFinite(remainingTaskCapacity)?remainingTaskCapacity:null} limitMessage={remainingTaskCapacity===0?quotaMessage:''} onLimitReached={()=>setNotice(quotaMessage)} onDone={value=>{if(value)setFriends(value)}}/><TaskEditDrawer task={editTask} data={data} open={Boolean(editTask)} onClose={closeEdit} onRefresh={onRefresh} onSaved={(msg,id,patch)=>{setTaskRows(rows=>rows.map(row=>row.id===id?{...row,...patch}:row));rowFeedback.mark(id,msg);setSuccessToast(msg);flashTask(id)}}/><Toast message={successToast} onClose={closeSuccessToast}/><SparkDetail target={sparkTarget} onClose={()=>setSparkTarget(null)} request={api}/>
   </>;
 }
 
@@ -1108,31 +1207,34 @@ function Accounts({data,onRefresh}) {
 
 function Runs({data}) {
   const location=useLocation();
-  const requestedFilter=new URLSearchParams(location.search).get('status')||'';
   const routeParams=new URLSearchParams(location.search);
   const runIdFilter=routeParams.get('run_id')||'';
-  const taskIdFilter=routeParams.get('task_id')||'';
-  const accountIdFilter=routeParams.get('account_id')||'';
-  const supportIdFilter=routeParams.get('support_id')||'';
+  const requestedFilter=runIdFilter?'':routeParams.get('status')||'';
+  const taskIdFilter=runIdFilter?'':routeParams.get('task_id')||'';
+  const accountIdFilter=runIdFilter?'':routeParams.get('account_id')||'';
   const locatedRun=useRef('');
-  const initialFilter=['success','failed','submitted_unconfirmed','running','other'].includes(requestedFilter)?requestedFilter:'';
+  const initialFilter=['success','failed','submitted_unconfirmed','running','retrying','skipped','other'].includes(requestedFilter)?requestedFilter:'';
   const [rows,setRows]=useState([]);
   const navigate=useNavigate();
   const [filter,setFilterState]=useState(initialFilter);
   useEffect(()=>setFilterState(initialFilter),[initialFilter]);
-  const setFilter=value=>{setFilterState(value);setRunPage(1);const params=new URLSearchParams(location.search);if(value)params.set('status',value);else params.delete('status');navigate({pathname:'/runs',search:params.toString()},{replace:true})};
+  const listParams=()=>runIdFilter?new URLSearchParams():new URLSearchParams(location.search);
+  const setFilter=value=>{setFilterState(value);setRunPage(1);const params=listParams();if(value)params.set('status',value);else params.delete('status');navigate({pathname:'/runs',search:params.toString()},{replace:true})};
   const [expanded,setExpanded]=useState(null);
   const [runsError,setRunsError]=useState('');
-  const nameFilter=new URLSearchParams(location.search).get('q')||'';
-  const dayFilter = new URLSearchParams(location.search).get('day') || '';
+  const nameFilter=runIdFilter?'':routeParams.get('q')||'';
+  const dayFilter=runIdFilter?'':routeParams.get('day')||'';
   const removeDay = () => {
     const params = new URLSearchParams(location.search);
     params.delete('day');
     setRunPage(1);
     navigate({pathname:'/runs',search:params.toString()},{replace:true});
   };
-  const clearNoticeTarget=()=>{const params=new URLSearchParams(location.search);['run_id','task_id','account_id','support_id'].forEach(key=>params.delete(key));setRunPage(1);navigate({pathname:'/runs',search:params.toString()},{replace:true})};
-  const setNameFilter=value=>{setRunPage(1);const params=new URLSearchParams(location.search);if(value)params.set('q',value);else params.delete('q');navigate({pathname:'/runs',search:params.toString()},{replace:true})};
+  const focusedRun=runIdFilter?rows.find(row=>row.id===runIdFilter):null;
+  const clearNoticeTarget=()=>{setRunPage(1);navigate({pathname:'/runs',search:new URLSearchParams({task_id:focusedRun.taskId}).toString()},{replace:true})};
+  const setNameFilter=value=>{setRunPage(1);const params=listParams();if(value)params.set('q',value);else params.delete('q');navigate({pathname:'/runs',search:params.toString()},{replace:true})};
+  const [revision,setRevision]=useState(0);
+  const refreshRuns=React.useCallback(()=>setRevision(value=>value+1),[]);
   const [runPage,setRunPage]=useState(1), [runPagination,setRunPagination]=useState(null), [reading,setReading]=useState(true);
   const runQuery=useDebounced(nameFilter);
   useEffect(()=>setExpanded(null),[filter,runQuery,dayFilter,runPage]);
@@ -1148,18 +1250,19 @@ function Runs({data}) {
       const nextRows=asList(value.items);setRows(nextRows);setExpanded(current=>nextRows.some(item=>item.id===current)?current:runIdFilter&&nextRows.some(item=>item.id===runIdFilter)?runIdFilter:null);setRunPagination({total:value.total??nextRows.length,page:value.page??runPage,pages:value.pages??1});
     }).catch(error=>{if(error.name!=='AbortError')setRunsError(error.message)}).finally(()=>{if(!controller.signal.aborted)setReading(false)});
     return()=>controller.abort();
-  },[filter,runQuery,dayFilter,runPage,runIdFilter,taskIdFilter,accountIdFilter,data?.runs]);
+  },[filter,runQuery,dayFilter,runPage,runIdFilter,taskIdFilter,accountIdFilter,data?.runs,revision]);
   useEffect(()=>{
     if(!runIdFilter||reading||!rows.some(run=>run.id===runIdFilter)||locatedRun.current===runIdFilter)return;
     locatedRun.current=runIdFilter;
     const reduce=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     requestAnimationFrame(()=>{const node=document.getElementById(`run-row-${runIdFilter}`);node?.scrollIntoView({behavior:reduce?'auto':'smooth',block:'center'});node?.focus({preventScroll:true})});
   },[runIdFilter,reading,rows]);
-  const displayedRows=rows;
+  const displayedRows=runIdFilter?rows.filter(row=>row.id===runIdFilter):rows;
   const tone=r=>r.status==='success'?'good':r.status==='failed'?'danger':r.status==='submitted_unconfirmed'?'warn':r.status==='running'?'running':'neutral';
   const runFilterItems=[{value:'',label:'全部'},{value:'success',label:'已发出'},{value:'failed',label:'未发出'},{value:'running',label:'执行中'},{value:'submitted_unconfirmed',label:'待核实'}];
   if (filter==='other') runFilterItems.push({value:'other',label:'其他状态'});
- return <><PageHeader eyebrow="04 / DELIVERY LOG" title="执行记录" text="每次发送都保留可核对的状态、阶段和尝试历史。"/>{runIdFilter&&<div className="run-notice-focus" role="status"><div className="grow"><b>已定位通知中的执行</b><small>{supportIdFilter ? "支持编号 "+supportIdFilter : nameFilter+" · "+dayFilter+" · 已限制到通知对应任务"}</small></div><Button variant="quiet" onClick={clearNoticeTarget}>查看该好友全部记录</Button></div>}<div className="runs-summary" aria-label="当前页执行统计"><span className="muted-copy">当前页</span><span className="runs-summary-item good"><b>{rows.filter(r=>r.status==='success').length}</b> 已发出</span><span className="runs-summary-item warn"><b>{rows.filter(r=>r.status==='submitted_unconfirmed').length}</b> 待核实</span><span className="runs-summary-item danger"><b>{rows.filter(r=>r.status==='failed').length}</b> 未发出</span></div><div className="toolbar runs-toolbar"><RubberSegment className="admin-segment" items={runFilterItems} value={filter} onChange={setFilter} trackColor="rgba(255,255,255,.035)" thumbColor="#ff6b25" textColor="#a88f83" activeTextColor="#20100a" size="md" radius={999} inset={3} equalSlots={false} draggable={false} aria-label="执行记录筛选"/><input className="input compact-search" value={nameFilter} onChange={e=>{setNameFilter(e.target.value);setRunPage(1)}} placeholder="按好友名搜索"/><span className="runs-count">{reading?'读取中…':`${runPagination?.total??rows.length} 条记录`}</span></div><FilterSummary items={[{key:'day',label:'北京时间',value:dayFilter,onRemove:removeDay},{key:'q',label:'好友',value:nameFilter,onRemove:()=>setNameFilter('')},{key:'status',label:'结果',value:filter?runFilterItems.find(item=>item.value===filter)?.label:'',onRemove:()=>setFilter('')}]} onClear={()=>{setFilterState('');setRunPage(1);navigate('/runs',{replace:true})}}/>{runsError&&<div className="inline-feedback danger-text" role="alert">{runsError}</div>}<Card className="runs-card" aria-busy={reading}>{reading&&!rows.length?<ListSkeleton label="正在读取执行记录…"/>:displayedRows.length?<div className="run-list"><MotionList className="run-motion-list">{displayedRows.map(r=>{const open=expanded===r.id;const detailId=`run-detail-${r.id}`;return <div className={`run-row ${open?'is-expanded':''}`} data-motion-state={r.status||'unknown'} id={`run-row-${r.id}`} key={r.id} role="button" tabIndex="0" aria-expanded={open} aria-controls={detailId} aria-label={`${r.name||'执行记录'}，${r.label||r.status||'状态未知'}。按 Enter 或空格查看详情`} onClick={event=>{if(event.target.closest('button,a,input,select'))return;setExpanded(open?null:r.id)}} onKeyDown={e=>{if(e.target.closest?.('button,a,input,textarea,select'))return;if(e.key==='Enter'||e.key===' '){e.preventDefault();setExpanded(open?null:r.id)}}}><span className={`run-dot ${r.status}`} aria-hidden="true"/><div className="grow"><b>{r.name}</b><small>{r.time} · {r.kind||r.stage}</small><MotionDisclosure open={open} id={detailId} className="run-detail"><span>执行阶段：{r.stage||'—'}</span><span>{r.error||r.guidance?.text||(r.status==='success'?'本次执行已确认完成。':'系统仍在处理，请等待结果。')}</span>{['account_verification_required','account_login_required','login_expired'].includes(r.error_code)&&data.tasks?.find(task=>task.id===r.taskId)?.accountId&&<Link className="text-action run-recovery-link" to={`/accounts#account-${data.tasks.find(task=>task.id===r.taskId).accountId}`}>查看账号并处理验证<StatusIcon kind="chevronRight" className="navigation-chevron"/></Link>}{r.support_id&&<SupportReference value={r.support_id}/>} {open&&r.status==='submitted_unconfirmed'&&r.taskId&&<TaskProbeAction taskId={r.taskId} runId={r.id} csrf={data?.csrf} label="核对这次发送（只读）"/>}{r.timeline?.map(item=><span key={`timeline-${item.sequence}`}><b>{item.occurred_at} · {item.stage}</b> {item.detail||item.event}</span>)}{r.attempts?.map(a=><span key={a.number}>第 {a.number} 次：{a.reason||a.stage||'—'}</span>)}</MotionDisclosure></div><Badge tone={tone(r)}>{r.label||r.status}</Badge><span className="run-error">{r.error||r.guidance?.text||(r.status==='success'?'已确认发送完成':r.status==='submitted_unconfirmed'?'发送结果待核实':'等待执行结果')}</span></div>})}</MotionList></div>:<Empty title={filter||nameFilter||dayFilter?'没有匹配的执行记录':'还没有执行记录'} text={filter||nameFilter||dayFilter?'试试其他结果类型，或清除搜索条件。':'任务开始运行后，结果会出现在这里。'} action={filter||nameFilter||dayFilter?<Button variant="quiet" onClick={()=>{setFilterState('');setRunPage(1);navigate('/runs',{replace:true})}}>清除筛选</Button>:null}/>}</Card>{runPagination&&runPagination.pages>1&&<div className="admin-pagination"><span>共 {runPagination.total} 条 · 第 {runPagination.page} / {runPagination.pages} 页</span><div><Button variant="quiet" disabled={reading||runPagination.page<=1} onClick={()=>setRunPage(runPagination.page-1)}>上一页</Button><Button variant="quiet" disabled={reading||runPagination.page>=runPagination.pages} onClick={()=>setRunPage(runPagination.page+1)}>下一页</Button></div></div>}</>;
+  if (filter==='skipped'||filter==='retrying') runFilterItems.push({value:filter,label:filter==='skipped'?'已跳过':'等待重试'});
+ return <><PageHeader eyebrow="04 / DELIVERY LOG" title="执行记录" text="每次发送都保留可核对的状态、阶段和尝试历史。"/>{focusedRun&&<div className="run-notice-focus" role="status"><div className="grow"><b>{focusedRun.reconciled?'已核实 · 已发出':'这次执行 · '+focusedRun.label}</b><small>{focusedRun.name} · {focusedRun.time}</small></div><Button variant="quiet" onClick={clearNoticeTarget}>查看此任务记录</Button></div>}<div className="runs-summary" aria-label="当前页执行统计"><span className="muted-copy">当前页</span><span className="runs-summary-item good"><b>{rows.filter(r=>r.status==='success').length}</b> 已发出</span><span className="runs-summary-item warn"><b>{rows.filter(r=>r.status==='submitted_unconfirmed').length}</b> 待核实</span><span className="runs-summary-item danger"><b>{rows.filter(r=>r.status==='failed').length}</b> 未发出</span></div><div className="toolbar runs-toolbar"><RubberSegment className="admin-segment" items={runFilterItems} value={filter} onChange={setFilter} trackColor="rgba(255,255,255,.035)" thumbColor="#ff6b25" textColor="#a88f83" activeTextColor="#20100a" size="md" radius={999} inset={3} equalSlots={false} draggable={false} aria-label="执行记录筛选"/><input className="input compact-search" value={nameFilter} onChange={e=>{setNameFilter(e.target.value);setRunPage(1)}} placeholder="按好友名搜索"/><span className="runs-count">{reading?'读取中…':`${runPagination?.total??rows.length} 条记录`}</span></div><FilterSummary items={[{key:'day',label:'北京时间',value:dayFilter,onRemove:removeDay},{key:'q',label:'好友',value:nameFilter,onRemove:()=>setNameFilter('')},{key:'status',label:'结果',value:filter?runFilterItems.find(item=>item.value===filter)?.label:'',onRemove:()=>setFilter('')}]} onClear={()=>{setFilterState('');setRunPage(1);navigate('/runs',{replace:true})}}/>{runsError&&<div className="inline-feedback danger-text" role="alert">{runsError}</div>}<Card className="runs-card" aria-busy={reading}>{reading&&!rows.length?<ListSkeleton label="正在读取执行记录…"/>:displayedRows.length?<div className="run-list"><MotionList className="run-motion-list">{displayedRows.map(r=>{const open=expanded===r.id;const detailId=`run-detail-${r.id}`;return <div className={`run-row ${open?'is-expanded':''}`} data-motion-state={r.status||'unknown'} id={`run-row-${r.id}`} key={r.id} role="button" tabIndex="0" aria-expanded={open} aria-controls={detailId} aria-label={`${r.name||'执行记录'}，${r.label||r.status||'状态未知'}。按 Enter 或空格查看详情`} onClick={event=>{if(event.target.closest('button,a,input,select'))return;setExpanded(open?null:r.id)}} onKeyDown={e=>{if(e.target.closest?.('button,a,input,textarea,select'))return;if(e.key==='Enter'||e.key===' '){e.preventDefault();setExpanded(open?null:r.id)}}}><span className={`run-dot ${r.status}`} aria-hidden="true"/><div className="grow"><b>{r.name}</b><small>{r.time} · {r.kind||r.stage}</small><MotionDisclosure open={open} id={detailId} className="run-detail">{r.status==='retrying'&&r.retry_at&&<span>预计重试：{r.retry_at}（北京时间）</span>}<span>执行阶段：{r.stage||'—'}</span><span>{r.error||r.guidance?.text||(r.status==='success'?'本次执行已确认完成。':'系统仍在处理，请等待结果。')}</span>{['account_verification_required','account_login_required','login_expired'].includes(r.error_code)&&data.tasks?.find(task=>task.id===r.taskId)?.accountId&&<Link className="text-action run-recovery-link" to={`/accounts#account-${data.tasks.find(task=>task.id===r.taskId).accountId}`}>查看账号并处理验证<StatusIcon kind="chevronRight" className="navigation-chevron"/></Link>}{r.support_id&&<SupportReference value={r.support_id}/>} {open&&r.status==='submitted_unconfirmed'&&r.taskId&&<TaskProbeAction taskId={r.taskId} runId={r.id} csrf={data?.csrf} label="核对这次发送（只读）" onReconciled={refreshRuns}/>}{r.timeline?.map(item=><span key={`timeline-${item.sequence}`}><b>{item.occurred_at} · {item.stage}</b> {item.detail||item.event}</span>)}{r.attempts?.map(a=><span key={a.number}>第 {a.number} 次：{a.reason||a.stage||'—'}</span>)}</MotionDisclosure></div><Badge tone={tone(r)}>{r.reconciled?'已核实 · 已发出':r.label||r.status}</Badge><span className="run-error">{r.error||r.guidance?.text||(r.status==='success'?'已确认发送完成':r.status==='submitted_unconfirmed'?'发送结果待核实':'等待执行结果')}</span></div>})}</MotionList></div>:<Empty title={runIdFilter?'这条执行记录已不可用':filter||nameFilter||dayFilter?'没有匹配的执行记录':'还没有执行记录'} text={runIdFilter?'可以返回执行记录查看其他结果。':filter||nameFilter||dayFilter?'试试其他结果类型，或清除搜索条件。':'任务开始运行后，结果会出现在这里。'} action={runIdFilter||filter||nameFilter||dayFilter?<Button variant="quiet" onClick={()=>{setFilterState('');setRunPage(1);navigate('/runs',{replace:true})}}>清除筛选</Button>:null}/>}</Card>{runPagination&&runPagination.pages>1&&<div className="admin-pagination"><span>共 {runPagination.total} 条 · 第 {runPagination.page} / {runPagination.pages} 页</span><div><Button variant="quiet" disabled={reading||runPagination.page<=1} onClick={()=>setRunPage(runPagination.page-1)}>上一页</Button><Button variant="quiet" disabled={reading||runPagination.page>=runPagination.pages} onClick={()=>setRunPage(runPagination.page+1)}>下一页</Button></div></div>}</>;
 }
 
 function TaskEditDrawer({task, data, open, onClose, onRefresh, onSaved}) {

@@ -365,6 +365,12 @@ def claim_next_due_task(
     if task is None:
         return None
     scheduled_for = _utc(task.next_run_at)
+    if session.scalar(select(TaskRun.id).where(
+        TaskRun.task_id == task.id, TaskRun.scheduled_for == scheduled_for,
+        TaskRun.error_code == "user_skipped",
+    )):
+        task.next_run_at = compute_next_run(task.send_time, now_utc)
+        return None
     previous_retry = session.scalar(
         select(TaskRun)
         .where(

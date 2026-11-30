@@ -204,6 +204,8 @@ def queue_waiting_task(db, task, now):
     existing = db.scalar(select(TaskRun).where(TaskRun.task_id == task.id,
                                               TaskRun.scheduled_for == scheduled))
     if existing:
+        if existing.error_code == "user_skipped":
+            task.next_run_at = compute_next_run(task.send_time, now)
         return
     prior = db.scalar(select(TaskRun).where(TaskRun.task_id == task.id,
         TaskRun.status == "retrying", TaskRun.retry_after == scheduled).order_by(TaskRun.attempt.desc()).limit(1))

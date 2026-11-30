@@ -22,6 +22,7 @@ def _data(context, base):
     third = {**first, 'id': 'broken-task', 'name': '旧友', 'sec_uid': 'test-friend-three', 'spark': broken}
     data['tasks'] = [first, second, third]
     data['runs'] = [{**data['runs'][0], 'taskId': first['id'], 'status': 'success', 'label': '已发出'}]
+    data['home_tasks'] = [{**first,'today_run':data['runs'][0]}, {**second,'today_run':None}, {**third,'today_run':None}]
     data['membership'].update(max_tasks=10, can_add_task=True)
     data['resource_limits'].update(tasks_max=10, tasks_enabled_total=3)
     contacts = [
@@ -59,7 +60,7 @@ def test_streak_cards_details_and_filters_are_readable_without_changing_delivery
         page.route('**/api/streaks/history?*', detail)
         page.goto(base + '/dashboard', wait_until='networkidle')
         card = page.locator('.fire-friend-with-streak').filter(has=page.get_by_role('button', name='编辑 小琪 的任务', exact=True))
-        expect(card.locator('.badge')).to_have_text('已完成')
+        expect(card.locator('.badge')).to_have_text('已发出')
         expect(card.locator('.streak-summary')).to_contain_text('128')
         expect(card.locator('.streak-summary')).to_contain_text('已点亮')
         summary_box = card.locator('.streak-summary').bounding_box()

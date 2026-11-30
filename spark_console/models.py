@@ -769,13 +769,16 @@ class OperationSettings(Base):
 
 class TaskProbe(Base):
     __tablename__ = 'task_probes'
-    __table_args__ = (Index('ix_task_probes_status_created','status','created_at'),)
+    __table_args__ = (Index('ix_task_probes_status_created','status','created_at'),
+                      Index('ix_patrol_owner_account_time','owner_id','patrol_account_id','created_at'),)
     id: Mapped[str] = mapped_column(String(36),primary_key=True,default=uuid_string)
     task_id: Mapped[str] = mapped_column(ForeignKey('spark_tasks.id',ondelete='CASCADE'),index=True)
     owner_id: Mapped[str] = mapped_column(ForeignKey('users.id',ondelete='CASCADE'),index=True)
     actor_id: Mapped[str | None] = mapped_column(ForeignKey('users.id',ondelete='SET NULL'))
     run_id: Mapped[str | None] = mapped_column(ForeignKey('task_runs.id',ondelete='CASCADE'))
     kind: Mapped[str] = mapped_column(String(16),default='selfcheck')
+    patrol_id: Mapped[str | None] = mapped_column(String(36))
+    patrol_account_id: Mapped[str | None] = mapped_column(String(36))
     status: Mapped[str] = mapped_column(String(24),default='queued',index=True)
     result_json: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),default=utc_now)

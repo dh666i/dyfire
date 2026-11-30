@@ -8,7 +8,7 @@ const needsVerification=account=>['verification','invalid','relogin'].includes(a
 
 // All figures describe the supplied execution records, never an estimated rate.
 export default function DailyOverview({accounts=[],runs=[],runDay,totals,limits={},onAccountTasks,onCreate}) {
-  const counts={success:0,running:0,unconfirmed:0,failed:0,other:0};
+  const counts={success:0,running:0,unconfirmed:0,failed:0,retrying:0,skipped:0,other:0};
   const statusCounts = totals ?? runs.reduce((result,run) => {
     result[run.status] = (result[run.status] ?? 0) + 1;
     return result;
@@ -17,23 +17,24 @@ export default function DailyOverview({accounts=[],runs=[],runDay,totals,limits=
   const day = runDay || new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'});
   const records = status => `/runs?${new URLSearchParams(status ? {status,day} : {day})}`;
   for(const [status,count] of Object.entries(statusCounts)) {
-    const key=status==='success'?'success':status==='running'?'running':status==='submitted_unconfirmed'?'unconfirmed':status==='failed'?'failed':'other';
+    const key=status==='submitted_unconfirmed'?'unconfirmed':Object.hasOwn(counts,status)?status:'other';
     counts[key] += count;
   }
   const valid=accounts.filter(healthy).length;
   const attention=accounts.filter(account=>!healthy(account));
   const verification=attention.filter(needsVerification);
   const statuses=[['success','已发出'],['running','执行中'],['unconfirmed','待核实'],['failed','未发出']];
+  const additional=[['retrying','等待重试'],['skipped','已跳过'],['other','其他状态']].filter(([key])=>counts[key]>0);
   const accountTotal=limits.accounts_total??accounts.length;
   return <section className="daily-overview" aria-label="今日续火概览" data-reveal="section">
     <div className="daily-execution">
       <div className="daily-section-head"><span className="daily-label">今日执行</span><Link className="text-action" to={records()}>查看记录<StatusIcon kind="chevronRight" className="navigation-chevron"/></Link></div>
       <div className="daily-main-number"><strong><LiveNumber value={counts.success}/></strong><div><span>次已确认发送</span><small>{runCount?`共 ${runCount} 次执行记录`:'任务执行后，结果会显示在这里'}</small></div></div>
-      <div className="daily-progress" role="img" aria-label={`今日记录：${statuses.map(([key,label])=>`${counts[key]} 次${label}`).join('，')}${counts.other?`，${counts.other} 次其他状态`:''}`}>
+      <div className="daily-progress" role="img" aria-label={`今日记录：${[...statuses,...additional].map(([key,label])=>`${counts[key]} 次${label}`).join('，')}`}>
         {Object.entries(counts).map(([key,count])=>count>0&&<span key={key} className={`is-${key}`} style={{flex:count}}/>)}
       </div>
       <div className="daily-statuses">{statuses.map(([key,label])=><Link key={key} className={`daily-stat is-${key}`} aria-label={`${label} ${counts[key]} 次`} to={records(key==='unconfirmed'?'submitted_unconfirmed':key)}><span><i/>{label}</span><b><LiveNumber value={counts[key]}/></b></Link>)}</div>
-      {counts.other>0&&<Link className="daily-other text-action" to={records('other')}>另有 {counts.other} 次其他状态，查看记录<StatusIcon kind="chevronRight" className="navigation-chevron"/></Link>}
+      {additional.length>0&&<div className="daily-other">{additional.map(([key,label])=><Link key={key} className="text-action" to={records(key)}>{label} {counts[key]} 次<StatusIcon kind="chevronRight" className="navigation-chevron"/></Link>)}</div>}
     </div>
     <div className="daily-accounts">
       <div className="daily-section-head"><h2>抖音账号</h2><Link className="text-action" to="/accounts">管理账号<StatusIcon kind="chevronRight" className="navigation-chevron"/></Link></div>

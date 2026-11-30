@@ -2,11 +2,12 @@
 import asyncio
 import pytest
 from core.session_health import SessionEvidence
+from core.web_chat import TargetMatch
 from spark_console import read_only_probe
 
 
-@pytest.mark.parametrize('state',['valid','verification'])
-def test_inspector_enforces_session_before_identity_and_only_reads(monkeypatch,state):
+@pytest.mark.parametrize('state,identity_match',[('valid',True),('valid',False),('verification',False)])
+def test_inspector_enforces_session_before_identity_and_only_reads(monkeypatch,state,identity_match):
     events=[]
     class Locator:
         @property
@@ -35,17 +36,27 @@ def test_inspector_enforces_session_before_identity_and_only_reads(monkeypatch,s
     async def identity(context):events.append('identity');return {'platform_user_id':'fixture-owner'}
     async def target(page,name,**kwargs):
         assert kwargs['target_sec_uid']=='fixture-target';events.append('target')
+        return TargetMatch(name,identity_match)
     monkeypatch.setattr('playwright.async_api.async_playwright',Manager)
     monkeypatch.setattr(read_only_probe,'wait_for_session',session)
     monkeypatch.setattr(read_only_probe,'read_self_profile',identity)
-    monkeypatch.setattr(read_only_probe,'select_web_chat_target',target)
+    monkeypatch.setattr(read_only_probe,'select_web_chat_target_match',target)
     raw=b'[{"name":"sid","value":"isolated","domain":".example.invalid","path":"/"}]'
     result=asyncio.run(read_only_probe.inspect_task(raw,1,'fixture','fixture-target','douyin_sticker',message_id='receipt',expected_user_id='fixture-owner'))
     assert events[-1]=='closed'
-    if state=='valid':
+    if state=='valid' and identity_match:
         assert 'error_code' not in result,result
         assert result['delivery']=='message_id_found' and result['checks']['sticker_entry']
         assert events==['navigation','authentication','identity','target','editor','closed']
+    elif state=='valid':
+        assert result['error_code']=='target_identity_unconfirmed'
+        assert not result['checks']['stable_target'] and result['delivery']=='unknown'
     else:
         assert result['error_code']=='SessionUnavailable'
         assert events==['navigation','authentication','closed']
+    if state=='valid':
+        patrol=asyncio.run(read_only_probe.inspect_account_tasks(raw,1,[
+            {'task_id':'task','name':'fixture','sec_uid':'fixture-target','kind':'text'},
+        ],expected_user_id='fixture-owner'))
+        assert patrol['items'][0]['state']==('ready' if identity_match else 'attention')
+        assert patrol['items'][0]['match']==('identity' if identity_match else 'name')

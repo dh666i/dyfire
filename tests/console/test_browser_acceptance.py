@@ -21,7 +21,6 @@ from spark_console.security import SessionService
 from spark_console.crypto import CookieCipher
 from spark_console.services.subscriptions import SubscriptionService
 from spark_console.services.audits import AuditService
-from tests.console.test_web_fixture import UserFixture
 from spark_console.web.app import create_app
 
 
@@ -35,8 +34,8 @@ def _capture_site_detail(page,name,*,full_page=False):
 
 
 @pytest.fixture(scope='module')
-def browser_site():
-    fixture=UserFixture();fixture.setUp()
+def browser_site(browser_store):
+    fixture=browser_store
     tokens={}
     with session_scope(fixture.engine) as db:
         user=db.get(User,fixture.uid);user.must_change_password=False
@@ -73,13 +72,13 @@ def browser_site():
     assert server.started
     with sync_playwright() as playwright:
         if not Path(playwright.chromium.executable_path).is_file():
-            server.should_exit=True;thread.join(10);fixture.tearDown()
+            server.should_exit=True;thread.join(10);sock.close()
             if os.environ.get('DYFIRE_REQUIRE_BROWSER')=='1':pytest.fail('Chromium is required in CI')
             pytest.skip('Chromium not installed; browser gate is required on CI')
         browser=playwright.chromium.launch(headless=True)
         try:yield browser,f'http://127.0.0.1:{port}',tokens
         finally:
-            browser.close();server.should_exit=True;thread.join(10);sock.close();fixture.tearDown()
+            browser.close();server.should_exit=True;thread.join(10);sock.close()
 
 
 @pytest.mark.parametrize('width',[360,390,430,768,1280,1440,1920])
@@ -291,6 +290,13 @@ def test_heatmap_has_one_floating_tooltip_without_layout_shift(browser_site):
         page.keyboard.press('Escape');expect(page.get_by_role('tooltip')).to_have_count(0)
         page.keyboard.press('ArrowRight');expect(cells.nth(214)).to_be_focused()
         expect(page.get_by_role('tooltip')).to_be_visible()
+        selected=cells.nth(214)
+        day=selected.get_attribute('aria-label').split(' · ')[0]
+        assert '成功发送' in selected.get_attribute('aria-label')
+        selected.press('Enter')
+        expect(selected).to_have_attribute('aria-pressed','true')
+        page.get_by_role('link',name=day+' 查看当天记录',exact=True).click()
+        assert parse_qs(urlparse(page.url).query)=={'day':[day],'status':['success']}
     finally:context.close()
 
 
@@ -424,6 +430,17 @@ def test_quality_account_select_and_friend_panel(browser_site,width,theme):
         output=Path('.artifacts/ui-controls-refinement/screenshots');output.mkdir(parents=True,exist_ok=True)
         page.screenshot(path=str(output/f'friend-panel-{theme}-{width}.png'))
         done.click();expect(panel).to_have_count(0);expect(trigger).to_contain_text('新好友')
+        trigger.click()
+        expect(panel.get_by_role('checkbox').first).to_be_checked()
+        panel.get_by_role('checkbox').first.uncheck()
+        page.keyboard.press('Escape')
+        expect(panel).to_have_count(0);expect(trigger).to_contain_text('新好友')
+        trigger.click()
+        expect(panel.get_by_role('checkbox').first).to_be_checked()
+        panel.get_by_role('checkbox').nth(1).check()
+        done.click()
+        expect(trigger).to_contain_text('新好友')
+        expect(trigger).to_contain_text('用于检查手机端换行与阅读的长名称好友')
         _capture_site_detail(page,'task-create-friend-selected')
         assert errors==[],errors
     finally:context.close()
@@ -1127,9 +1144,10 @@ def test_daily_overview_keeps_unconfirmed_separate_and_preserves_result_navigati
     context.add_cookies([{'name':'spark_session','value':tokens['user'],'url':base}])
     try:
         value=_context_navigation_payload(context,base)
-        statuses=['success','success','running','submitted_unconfirmed','submitted_unconfirmed','submitted_unconfirmed','failed']
+        statuses=['success','success','running','submitted_unconfirmed','submitted_unconfirmed','submitted_unconfirmed','failed','skipped','retrying']
         value['runs_date']='2026-11-13'
-        labels={'success':'已发出','running':'执行中','submitted_unconfirmed':'待核实','failed':'未发出'}
+        labels={'success':'已发出','running':'执行中','submitted_unconfirmed':'待核实','failed':'未发出','skipped':'已跳过','retrying':'等待重试'}
+        value['daily_run_counts']={status:statuses.count(status) for status in labels}
         value['runs']=[{'id':f'daily-run-{index}','taskId':f'daily-task-{index}',
             'status':status,'label':labels[status],'name':f'{labels[status]}验收好友{index}',
             'time':datetime.now(timezone.utc).isoformat(),'stage':'confirming',
@@ -1150,7 +1168,10 @@ def test_daily_overview_keeps_unconfirmed_separate_and_preserves_result_navigati
             # control's accessible name is the user-facing displayed result.
             label=labels['submitted_unconfirmed' if kind=='unconfirmed' else kind]
             expect(stat).to_have_attribute('aria-label',f'{label} {count} 次')
-        expect(overview.get_by_role('img',name='今日记录：2 次已发出，1 次执行中，3 次待核实，1 次未发出',exact=True)).to_be_visible()
+        expect(overview.get_by_role('img',name='今日记录：2 次已发出，1 次执行中，3 次待核实，1 次未发出，1 次等待重试，1 次已跳过',exact=True)).to_be_visible()
+        for status in ('retrying','skipped'):
+            expect(overview.get_by_role('link', name=f'{labels[status]} 1 次')).to_have_attribute(
+                'href', f'/runs?status={status}&day=2026-11-13')
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
         overview.locator('.daily-stat.is-failed').click()
         page.wait_for_url('**/runs?status=failed&day=2026-11-13')
@@ -1188,6 +1209,85 @@ def test_result_navigation_ignores_unknown_status_values(browser_site):
         assert reads and set(reads)=={''},reads
         expect(page.get_by_role('heading',name='还没有执行记录',exact=True)).to_be_visible()
     finally:context.close()
+
+
+def test_persisted_patrol_deep_task_skip_and_reconciled_notice(browser_site,browser_store):
+    import json
+    from spark_console.models import TaskProbe
+    from spark_console.scheduler import compute_next_run
+
+    browser, base, _ = browser_site
+    now = datetime.now(timezone.utc)
+    slot = compute_next_run('00:04', now)
+    with session_scope(browser_store.engine) as db:
+        user = User(username='patrol-workflow', password_hash='unused', role='user', must_change_password=False)
+        db.add(user); db.flush()
+        account = DouyinAccount(owner_user_id=user.id, display_name='巡查账号', encrypted_cookies=b'test',
+                                cookie_nonce=b'test', validation_state='valid')
+        db.add(account); db.flush()
+        def add_task(name, when, enabled=True):
+            task = SparkTask(owner_user_id=user.id, douyin_account_id=account.id, target_name=name,
+                             send_time=when, message_template='test', enabled=enabled)
+            db.add(task)
+            return task
+        first = add_task('可跳过好友', '00:04')
+        first.next_run_at = slot
+        for index in range(100):
+            add_task(f'其他好友{index:03}', '12:00', False)
+        deep = add_task('巡查好友', '23:58')
+        db.flush()
+        run = TaskRun(task_id=deep.id, scheduled_for=now, status='success', stage='reconciled')
+        items = [{'task_id':first.id,'name':first.target_name,'state':'ready','match':'identity','summary':'身份已确认'},
+                 {'task_id':deep.id,'name':deep.target_name,'state':'attention','match':'name','summary':'找到同名好友，请核对身份'}]
+        db.add_all([run, TaskProbe(task_id=first.id, owner_id=user.id, actor_id=user.id, kind='patrol',
+                                   patrol_id='browser-patrol', patrol_account_id=account.id, status='succeeded',
+                                   finished_at=now, result_json=json.dumps({'items':items}))])
+        token, session = SessionService(browser_store.settings.session_key_file.read_bytes()).create_record(user.id)
+        db.add(session); db.flush()
+        task_id, deep_id, run_id = first.id, deep.id, run.id
+
+    context = browser.new_context(viewport={'width':390, 'height':844}, reduced_motion='reduce')
+    context.add_cookies([{'name':'spark_session','value':token,'url':base}])
+    try:
+        bootstrap = context.request.get(base+'/api/app/bootstrap').json()
+        assert deep_id not in {item['id'] for item in bootstrap['tasks']}
+        page = context.new_page()
+        errors = []
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        page.goto(base+'/accounts')
+        patrol = page.get_by_role('region',name='账号任务巡查')
+        expect(patrol).to_contain_text('已查 2 位')
+        expect(patrol.get_by_role('listitem')).to_have_count(1)
+        patrol.get_by_role('button',name='查看全部结果').click()
+        expect(patrol.get_by_role('listitem')).to_have_count(2)
+        page.reload()
+        expect(patrol.get_by_role('listitem')).to_have_count(1)
+        with page.expect_response(lambda response:response.url==base+'/api/app/tasks/'+deep_id and response.ok):
+            patrol.get_by_role('link',name='查看 巡查好友 的任务').click()
+        editor = page.get_by_role('dialog',name='编辑 巡查好友')
+        expect(editor).to_be_visible()
+        editor.get_by_role('button',name='关闭',exact=True).click()
+        page.wait_for_url('**/studio')
+
+        page.get_by_role('button',name='可跳过好友 更多操作').click()
+        page.get_by_role('menuitem',name='只跳过下一次').click()
+        with page.expect_response(lambda response:response.url.endswith('/skip-next') and response.ok) as sent:
+            page.get_by_role('button',name='确认跳过').click()
+        skipped = sent.value.json()
+        assert datetime.fromisoformat(skipped['next_run_at']) == slot+timedelta(days=1)
+        page.reload()
+        saved = context.request.get(base+'/api/app/tasks/'+task_id).json()
+        assert saved['enabled'] and saved['next_run_at']==skipped['next_run_at']
+
+        page.goto(base+'/runs?status=submitted_unconfirmed&q=旧名字&run_id='+run_id)
+        expect(page.locator('.run-notice-focus')).to_contain_text('已核实 · 已发出')
+        expect(page.locator('.run-row')).to_have_count(1)
+        page.get_by_role('button',name='查看此任务记录').click()
+        expect(page).to_have_url(base+'/runs?task_id='+deep_id)
+        expect(page.locator('.run-row')).to_contain_text('巡查好友')
+        assert not errors, errors
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize('width',[390,1440])

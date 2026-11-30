@@ -43,6 +43,10 @@ class Enabled(BaseModel):
     enabled: bool
 
 
+class SkipOccurrence(BaseModel):
+    scheduled_for: datetime
+
+
 def build_studio_router(engine, auth, cipher):
     router = APIRouter()
 
@@ -180,7 +184,7 @@ def build_studio_router(engine, auth, cipher):
                     'ids': [t.id for t in tasks], 'times': [t.send_time for t in tasks],
                     'count': len(tasks), 'entries': entries,
                     'items': [{'id': t.id, 'name': t.target_name, 'accountId': t.douyin_account_id,
-                               'sec_uid': stable_uid, 'time': t.send_time,
+                               'sec_uid': stable_uid, 'time': t.send_time, 'next_run_at': t.next_run_at.isoformat(),
                                'kind': '续火花表情' if t.message_kind == 'douyin_sticker' else '文字消息',
                                'message': t.message_template, 'enabled': t.enabled, 'avatar': avatars.get(t.id),
                                'confirmed': False, 'status': 'scheduled'}
@@ -223,6 +227,27 @@ def build_studio_router(engine, auth, cipher):
                 raise HTTPException(409, str(error))
         return {'saved': True}
 
+    @router.post('/api/studio/tasks/{task_id}/skip-next')
+    def skip_next(task_id: str, payload: SkipOccurrence, request: Request):
+        with session_scope(engine) as db:
+            if engine.dialect.name == 'sqlite':
+                db.execute(text('BEGIN IMMEDIATE'))
+            user, session = auth.current(request, db)
+            auth.csrf(session, request.headers.get('X-CSRF-Token', ''))
+            audit = AuditService(db)
+            try:
+                task, run = TaskService(db, AccountService(db,cipher,audit), audit).skip_next(
+                    user.id, task_id, payload.scheduled_for, datetime.now(timezone.utc))
+            except NotFound as error:
+                raise HTTPException(404, str(error)) from error
+            except ValidationError as error:
+                raise HTTPException(422, str(error)) from error
+            except Conflict as error:
+                raise HTTPException(409, str(error)) from error
+            from spark_console.scheduler import _utc
+            return {'id':task.id,'run_id':run.id,'skipped_at':_utc(run.scheduled_for),
+                    'next_run_at':_utc(task.next_run_at) if task.next_run_at else None,'enabled':task.enabled}
+
     @router.delete('/api/studio/tasks/{task_id}')
     def delete(task_id: str, request: Request):
         with session_scope(engine) as db:
@@ -256,6 +281,11 @@ def build_studio_router(engine, auth, cipher):
         with session_scope(engine) as db:
             user,_ = auth.current(request,db)
             criteria=[SparkTask.owner_user_id==user.id]
+            if run_id:
+                # Already issued notification URLs include filters that describe
+                # the old result. The owned run ID identifies the current one.
+                account_id = task_id = q = status = ''
+                day = None
             if account_id:
                 criteria.append(SparkTask.douyin_account_id == account_id)
             if task_id:
@@ -271,7 +301,7 @@ def build_studio_router(engine, auth, cipher):
             if status:
                 if status == 'other':
                     criteria.append(TaskRun.status.not_in(('success','failed','submitted_unconfirmed','running')))
-                elif status not in ('success','failed','submitted_unconfirmed','running','skipped'):
+                elif status not in ('success','failed','submitted_unconfirmed','running','skipped','retrying'):
                     raise HTTPException(400,'记录状态无效')
                 else:
                     criteria.append(TaskRun.status==status)
@@ -288,6 +318,8 @@ def build_studio_router(engine, auth, cipher):
             return {'total':total,'page':page,'pages':pages,'items':[{'id':run.id,'taskId':task.id,'accountId':task.douyin_account_id,'name':task.target_name,
                 'time':shanghai_time(run.scheduled_for),'status':run.status,'label':run_view_status(run)['label'],
                 'stage':RUN_STAGE_LABELS.get(run.stage,run.stage),'guidance':run_guidance(run),
+                'reconciled':run.status=='success' and run.stage=='reconciled',
+                'retry_at':shanghai_time(run.retry_after) if run.status=='retrying' and run.retry_after else None,
                 'error':run.error_summary,'error_code':run.error_code,'support_id':support_id(run),'kind':'续火花表情' if task.message_kind=='douyin_sticker' else '文字消息',
                 'attempts':[{'number': attempt.number, 'status': attempt.status,
                     'stage': RUN_STAGE_LABELS.get(attempt.stage, attempt.stage), 'reason': attempt.reason,

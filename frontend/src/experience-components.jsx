@@ -74,6 +74,8 @@ export function ActivityHeatmap({activity = {}}) {
   const columns = Math.max(1, Math.ceil(days.length / 7));
   const maximum = Math.max(1, ...days.map(day => Number(day.count) || 0));
   const [tip, setTip] = useState(null);
+  const [selectedDate, setSelectedDate] = useState('');
+  const selectedDay = days.find(day => day.date === selectedDate && !day.outside) || days.findLast(day => !day.outside);
   const [focusedIndex, setFocusedIndex] = useState(0);
   const grid = useRef(null);
   const pointer = useRef(null);
@@ -98,7 +100,7 @@ export function ActivityHeatmap({activity = {}}) {
   }, [Boolean(tip)]);
   const show = (node, day, index) => {
     const rect = node.getBoundingClientRect();
-    setTip({index, text: `${day.date} · ${day.count || 0} 次互动`, x: Math.max(112, Math.min(innerWidth - 112, rect.left + rect.width / 2)), y: rect.top > 56 ? rect.top - 42 : rect.bottom + 8});
+    setTip({index, text: `${day.date} · 成功发送 ${day.count || 0} 次`, x: Math.max(112, Math.min(innerWidth - 112, rect.left + rect.width / 2)), y: rect.top > 56 ? rect.top - 42 : rect.bottom + 8});
   };
   const showFromPointer = (event, day, index) => {
     if (event.pointerType === 'touch') return;
@@ -118,8 +120,7 @@ export function ActivityHeatmap({activity = {}}) {
     setFocusedIndex(next); grid.current?.querySelector(`[data-day-index="${next}"]`)?.focus();
   };
   return <section data-reveal="section" className="fire-heat-card">
-    <div className="fire-section-title">近 365 天互动 · {activity.total || 0} 次</div>
-    <p className="fire-heat-hint">每格代表一天，悬停或点按查看当天记录</p>
+    <div className="fire-section-title">近 365 天成功发送 · {activity.total || 0} 次</div>
     <div className="fire-heat-scroll" tabIndex={0} role="region" aria-label="近365天发送热力图，可左右滚动">
       <div className="fire-heat-months" style={{gridTemplateColumns: `repeat(${columns},minmax(0,1fr))`}}>{Array.from({length: columns}, (_, index) => {
         const date = days[index * 7]?.date || '';
@@ -127,12 +128,15 @@ export function ActivityHeatmap({activity = {}}) {
       })}</div>
       <div ref={grid} className="fire-heat-grid" style={{gridTemplateColumns: `repeat(${columns},minmax(0,1fr))`}}>
         {days.map((day, index) => day.outside ? <i key={index} className="outside" aria-hidden="true"/> : <button key={day.date} type="button" className="fire-heat-day" data-day-index={index} tabIndex={index === focusedIndex ? 0 : -1}
-          style={{'--heat-intensity': Math.min(1, .12 + Number(day.count || 0) / maximum * .88)}} aria-label={`${day.date} · ${day.count || 0} 次互动`} aria-describedby={tip?.index === index ? id : undefined}
+          style={{'--heat-intensity': Math.min(1, .12 + Number(day.count || 0) / maximum * .88)}} aria-label={`${day.date} · 成功发送 ${day.count || 0} 次`} aria-pressed={selectedDay?.date===day.date} aria-describedby={tip?.index === index ? id : undefined}
           onPointerEnter={event => showFromPointer(event, day, index)} onPointerMove={event => { if (dismissedAt.current) showFromPointer(event, day, index); else pointer.current = {x: event.clientX, y: event.clientY}; }} onPointerLeave={() => setTip(null)}
-          onClick={event => { dismissedAt.current = null; show(event.currentTarget, day, index); }} onFocus={event => { dismissedAt.current = null; setFocusedIndex(index); show(event.currentTarget, day, index); }} onBlur={() => setTip(null)} onKeyDown={event => key(event, index)}/>)}
+          onClick={event => { dismissedAt.current = null; setSelectedDate(day.date); show(event.currentTarget, day, index); }} onFocus={event => { dismissedAt.current = null; setFocusedIndex(index); show(event.currentTarget, day, index); }} onBlur={() => setTip(null)} onKeyDown={event => key(event, index)}/>)}
       </div>
     </div>
-    <div className="fire-heat-legend"><span>少</span><i/><i/><i/><i/><span>多</span></div>
+    <div className="heatmap-day-action">
+      <div className="fire-heat-legend"><span>少</span><i/><i/><i/><i/><span>多</span></div>
+      {selectedDay && <Link className="text-action" to={`/runs?day=${selectedDay.date}&status=success`} aria-label={`${selectedDay.date} 查看当天记录`}>{Number(selectedDay.date.slice(5,7))}月{Number(selectedDay.date.slice(8,10))}日 · 查看当天记录</Link>}
+    </div>
     {tip && createPortal(<div id={id} role="tooltip" className="heat-tooltip" style={{left: tip.x, top: tip.y}}>{tip.text}</div>, document.body)}
   </section>;
 }

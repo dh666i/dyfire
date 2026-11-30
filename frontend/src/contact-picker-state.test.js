@@ -6,6 +6,23 @@ const contacts = count => Array.from({length:count}, (_, i) => ({sec_uid:`friend
 const snapshot = (count, extra={}) => ({items:contacts(count), total:count, has_more:false, next_offset:count, sync_has_more:null, can_sync_more:true, sync_next_limit:Math.min(100, count+20), ...extra});
 const deferred = () => { let resolve; const promise=new Promise(done=>{resolve=done});return {promise,resolve}; };
 
+test('reopening seeds the confirmed draft and cancelling edits leaves it untouched', async()=>{
+  const controller=createContactPickerController({request:async()=>snapshot(3)});
+  const draft=[contacts(3)[0],{sec_uid:'later-page',name:'其他页'}];
+  await controller.open('account','csrf',draft);
+  assert.deepEqual(controller.getSelectedItems(),draft);
+  controller.select('friend-2',true);
+  controller.select('friend-0',false);
+  controller.close();
+  await controller.open('account','csrf',draft);
+  assert.deepEqual(controller.getSelectedItems(),draft);
+  controller.select('friend-2',true);
+  assert.deepEqual(controller.getSelectedItems().map(x=>x.sec_uid),['friend-0','later-page','friend-2']);
+  controller.close();
+  await controller.open('another-account');
+  assert.deepEqual(controller.getSelectedItems(),[]);
+});
+
 test('unknown cached contacts retain a sync action and accept only supported limits', () => {
   for(const [count, expected] of [[0,20],[18,20],[20,40],[40,60],[41,60],[100,100],[125,100]]) {
     const page=contactPageMetadata({items:contacts(count), total:count, sync_has_more:null, sync_limit:0},count);

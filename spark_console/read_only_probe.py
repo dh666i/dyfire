@@ -1,6 +1,6 @@
 """Inspect a task's real account and conversation without composing a message."""
 import asyncio,time
-from core.web_chat import WEB_CHAT_URL,CHAT_EDITOR_SELECTOR,select_web_chat_target
+from core.web_chat import WEB_CHAT_URL,CHAT_EDITOR_SELECTOR,select_web_chat_target_match
 from core.session_health import wait_for_session,SessionUnavailable
 from core.account_profile import read_self_profile
 from core.stickers import STICKER_BUTTON_SELECTORS
@@ -31,9 +31,12 @@ async def inspect_task(raw,version,target,uid,kind,*,message_id=None,expected_us
             if not profile.get('platform_user_id') or profile['platform_user_id']!=expected_user_id:
                 result.update(error_code='account_identity_unavailable',summary='无法确认绑定身份，已停止自检');return result
             result['checks']['identity']=True
-            await step('target',select_web_chat_target(page,target,timeout=30000,target_sec_uid=uid or None))
+            match=await step('target',select_web_chat_target_match(page,target,timeout=30000,target_sec_uid=uid or None))
             await step('editor',page.wait_for_selector(CHAT_EDITOR_SELECTOR,timeout=15000))
-            result['checks'].update(target=True,stable_target=bool(uid),editor=True)
+            result['checks'].update(target=True,stable_target=match.by_identity,editor=True)
+            if not match.by_identity:
+                result.update(error_code='target_identity_unconfirmed',summary='仅按昵称找到会话，需核对好友身份。')
+                return result
             if kind=='douyin_sticker':
                 visible=False
                 for selector in STICKER_BUTTON_SELECTORS:
@@ -89,10 +92,14 @@ async def inspect_account_tasks(raw, version, targets, *, expected_user_id=None)
                 item={'task_id':target['task_id'],'name':target['name'],'state':'unchecked','summary':''}
                 started=time.monotonic()
                 try:
-                    await select_web_chat_target(page,target['name'],timeout=7000,target_sec_uid=target.get('sec_uid') or None)
+                    match=await select_web_chat_target_match(page,target['name'],timeout=7000,target_sec_uid=target.get('sec_uid') or None)
                     await page.wait_for_selector(CHAT_EDITOR_SELECTOR,timeout=5000)
-                    item.update(state='ready',summary='好友身份匹配，会话和输入入口可用')
-                    if target.get('kind')=='douyin_sticker':
+                    item['match'] = 'identity' if match.by_identity else 'name'
+                    if match.by_identity:
+                        item.update(state='ready',summary='已确认好友身份，会话和输入入口可用')
+                    else:
+                        item.update(state='attention',summary='找到同名好友，请核对身份')
+                    if match.by_identity and target.get('kind')=='douyin_sticker':
                         found=False
                         for selector in STICKER_BUTTON_SELECTORS:
                             try:

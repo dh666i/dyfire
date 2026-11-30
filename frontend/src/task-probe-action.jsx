@@ -2,9 +2,13 @@ import React, {useEffect, useRef, useState} from 'react';
 import {RowActionItem} from './row-actions.jsx';
 
 export function createProbeAction({api}) {
-function TaskProbeAction({taskId,runId,csrf,label='检查任务状态',menuItem=false}) {
+function TaskProbeAction({taskId,runId,csrf,label='检查任务状态',menuItem=false,onReconciled}) {
   const [probe,setProbe]=useState(null); const [busy,setBusy]=useState(false); const [error,setError]=useState('');
   const generation=useRef(0);
+  useEffect(()=>{
+    if(runId && probe?.status==='succeeded' && probe.result?.delivery==='message_id_found'
+       && probe.result?.checks?.identity && probe.result?.checks?.stable_target) onReconciled?.();
+  },[runId,probe?.id,probe?.status,onReconciled]);
   useEffect(()=>{
     const controller=new AbortController();const current=++generation.current;
     setProbe(null);setError('');setBusy(false);

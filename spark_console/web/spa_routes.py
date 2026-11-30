@@ -86,6 +86,7 @@ def _task_payload(db, tasks):
             "accountId": t.douyin_account_id,
             "sec_uid": identities[t.id].sec_uid if identities.get(t.id) else "",
             "time": t.send_time,
+            "next_run_at": _date_value(_aware(t.next_run_at)),
             "kind": "续火花表情" if t.message_kind == "douyin_sticker" else "文字消息",
             "message": t.message_template,
             "enabled": t.enabled,
@@ -94,6 +95,39 @@ def _task_payload(db, tasks):
         }
         for t in tasks
     ]
+
+
+def _today_runs(db, owner_id, start, *, task_ids=None, for_home=False):
+    ranked = select(TaskRun.id.label('run_id'),TaskRun.task_id,
+        func.row_number().over(partition_by=TaskRun.task_id,
+            order_by=(TaskRun.scheduled_for.desc(),TaskRun.id.desc())).label('position')
+    ).join(SparkTask,SparkTask.id==TaskRun.task_id).where(SparkTask.owner_user_id==owner_id,
+        TaskRun.scheduled_for>=start,TaskRun.scheduled_for<start+timedelta(days=1))
+    if task_ids is not None:
+        ranked = ranked.where(TaskRun.task_id.in_(task_ids))
+    latest = ranked.subquery()
+    query = select(SparkTask,TaskRun).outerjoin(latest,
+        (latest.c.task_id==SparkTask.id)&(latest.c.position==1)
+    ).outerjoin(TaskRun,TaskRun.id==latest.c.run_id).where(SparkTask.owner_user_id==owner_id)
+    if task_ids is not None:
+        query = query.where(SparkTask.id.in_(task_ids))
+    if for_home:
+        priority=case((TaskRun.status=='submitted_unconfirmed',0),
+            (TaskRun.error_code.in_(('account_verification_required','cookie_invalid','credential_invalid','target_ambiguous')),0),
+            (TaskRun.status=='failed',1),(TaskRun.status=='retrying',2),(TaskRun.status=='running',3),
+            (TaskRun.id.is_(None) & (SparkTask.next_run_at < start+timedelta(days=1)),4),else_=5)
+        query=query.where(or_(SparkTask.enabled.is_(True),TaskRun.id.is_not(None))).order_by(
+            priority,SparkTask.send_time,SparkTask.target_name,SparkTask.id).limit(9)
+    return db.execute(query).all()
+
+
+def _today_run(run):
+    if run is None:
+        return None
+    return {'id':run.id,'status':run.status,'label':run_view_status(run)['label'],
+            'error_code':run.error_code,'time':shanghai_time(run.scheduled_for),
+            'reconciled':run.stage=='reconciled' and run.status=='success',
+            'retry_at':_date_value(_aware(run.retry_after)) if run.status=='retrying' else None}
 
 
 def _date_value(value):
@@ -263,9 +297,6 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                     "occurred_at": shanghai_time(event.occurred_at),
                     "detail": event.detail,
                 } for event in bootstrap_events.get(run.id, [])]
-            latest = {}
-            for run in runs:
-                latest.setdefault(run.task_id, run.status)
             # Group the 365 displayed Shanghai calendar days in the database.
             # SQLite stores UTC datetimes without their timezone suffix, so
             # adding eight hours before extracting the date gives the same
@@ -334,14 +365,26 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                     }
                 )
             task_rows = _task_payload(db, tasks)
+            home_pairs = _today_runs(db,user.id,today_start,for_home=True)
+            details = {row['id']:row for row in task_rows}
+            missing = [task for task,_ in home_pairs if task.id not in details]
+            if missing:
+                details.update((row['id'],row) for row in _task_payload(db,missing))
+            latest = {task.id:_today_run(run) for task,run in home_pairs}
+            home_rows = [{**details[task.id], 'today_run':latest[task.id]} for task,_ in home_pairs]
+            latest.update({r.task_id:_today_run(r) for r in reversed(runs)})
+            if len(runs) == 80:
+                latest.update({t.id:_today_run(r) for t,r in _today_runs(db,user.id,today_start,task_ids=[t.id for t in tasks])})
             for row in task_rows:
-                row["status"] = latest.get(row["id"], "scheduled")
+                row["today_run"] = latest.get(row["id"])
+                row["status"] = (row["today_run"] or {}).get("status", "scheduled")
                 row["confirmed"] = row["status"] == "success"
             return {
                 "user": {"id": user.id, "name": user.username, "role": user.role},
                 "csrf": record.csrf_token,
                 "accounts": account_rows,
                 "tasks": task_rows,
+                "home_tasks": home_rows,
                 "resource_limits": {
                     "page_size": APP_BOOTSTRAP_PAGE_SIZE,
                     "accounts_total": int(account_total),
@@ -463,6 +506,15 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                 },
             }
 
+    @router.get("/api/app/tasks/{task_id}")
+    def owned_task(request: Request, task_id: str):
+        with session_scope(engine) as db:
+            user,_ = auth.current(request,db)
+            task=db.scalar(select(SparkTask).where(SparkTask.id==task_id,SparkTask.owner_user_id==user.id))
+            if task is None:
+                raise HTTPException(404,'任务不存在')
+            return _task_payload(db,[task])[0]
+
     @router.get("/api/app/tasks")
     def app_tasks(
         request: Request,
@@ -498,30 +550,12 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                 .limit(APP_BOOTSTRAP_PAGE_SIZE)
             ).all()
             rows = _task_payload(db, tasks)
-            latest = {}
-            if tasks:
-                latest_rank = (
-                    select(
-                        TaskRun.task_id,
-                        TaskRun.status,
-                        func.row_number()
-                        .over(
-                            partition_by=TaskRun.task_id,
-                            order_by=(TaskRun.scheduled_for.desc(), TaskRun.id.desc()),
-                        )
-                        .label("row_number"),
-                    )
-                    .where(TaskRun.task_id.in_([task.id for task in tasks]))
-                    .subquery()
-                )
-                for task_id, status in db.execute(
-                    select(latest_rank.c.task_id, latest_rank.c.status).where(
-                        latest_rank.c.row_number == 1
-                    )
-                ).all():
-                    latest.setdefault(task_id, status)
+            midnight = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=0,minute=0,second=0,microsecond=0)
+            latest = {task.id:_today_run(run) for task,run in _today_runs(db,user.id,midnight.astimezone(timezone.utc),
+                task_ids=[t.id for t in tasks])} if tasks else {}
             for row in rows:
-                row["status"] = latest.get(row["id"], "scheduled")
+                row["today_run"] = latest.get(row["id"])
+                row["status"] = (row["today_run"] or {}).get("status","scheduled")
                 row["confirmed"] = row["status"] == "success"
             return {
                 "items": rows,

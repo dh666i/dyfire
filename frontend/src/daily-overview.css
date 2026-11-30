@@ -24,7 +24,9 @@
 .daily-stat i,.daily-account-row small i { width:5px; height:5px; border-radius:50%; background:var(--ink-muted); flex-shrink:0; }
 .daily-stat.is-success i { background:var(--orange); }.daily-stat.is-running i { background:var(--state-warning); }.daily-stat.is-failed i { background:var(--state-danger); }
 .daily-stat b { font:500 23px/1.2 Inter,sans-serif; font-variant-numeric:tabular-nums; }
-.daily-other { display:inline-block; margin-top:16px; font-size:12px; color:var(--ink-soft); }
+.daily-progress .is-retrying { background:var(--state-warning); }
+.daily-progress .is-skipped { background:var(--ink-muted); }
+.daily-other { display:flex; flex-wrap:wrap; gap:4px 18px; margin-top:12px; font-size:12px; color:var(--ink-soft); }
 .daily-account-total { display:flex; align-items:baseline; gap:12px; margin:16px 0 10px; }
 .daily-account-total>strong { font:500 28px/1.3 Inter,sans-serif; color:var(--ink-dark); }
 .daily-account-total>strong span { color:var(--ink-muted); font-size:18px; }

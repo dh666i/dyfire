@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlparse
@@ -269,13 +270,13 @@ async def _select_web_chat_target_by_identity(page, sec_uid: str) -> bool:
     # Current web chat builds expose identity on conversation rows, while
     # search cards may expose it on a nested data attribute or profile href.
     # Keep the selectors narrow so an unrelated profile link is never clicked.
+    # Opaque identities containing CSS punctuation go through the exact DOM
+    # comparison below, where the value is passed as a separate argument.
     selectors = (
         f'{CONVERSATION_ITEM_SELECTOR}[data-sec-uid="{value}"]',
         f'[data-e2e="search-user-item"][data-sec-uid="{value}"]',
         f'{CONVERSATION_ITEM_SELECTOR}:has([data-sec-uid="{value}"])',
-        f'{CONVERSATION_ITEM_SELECTOR}:has(a[href*="{value}"])',
-        f'[data-e2e="search-user-item"]:has(a[href*="{value}"])',
-    )
+    ) if re.fullmatch(r'[A-Za-z0-9_-]+', value) else ()
     locator = getattr(page, "locator", None)
     if not callable(locator):
         return False
@@ -303,7 +304,11 @@ async def _select_web_chat_target_by_identity(page, sec_uid: str) -> bool:
                         return [...row.querySelectorAll('[data-sec-uid]')]
                           .some(node => node.getAttribute('data-sec-uid') === uid)
                           || [...row.querySelectorAll('a[href]')]
-                            .some(link => String(link.getAttribute('href') || '').includes(uid));
+                            .some(link => {
+                              const url = new URL(link.href, document.baseURI);
+                              return ['www.douyin.com', 'douyin.com'].includes(url.hostname)
+                                && ['/user/' + uid, '/user/' + uid + '/'].includes(url.pathname);
+                            });
                       };
                       const row = rows.find(hasIdentity);
                       if (!row) return false;
@@ -428,7 +433,18 @@ async def _click_first_visible_and_wait(page, locator) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class TargetMatch:
+    name: str
+    by_identity: bool
+
+
 async def select_web_chat_target(page, target, timeout=30000, aliases=(), target_sec_uid=None):
+    match = await select_web_chat_target_match(page, target, timeout, aliases, target_sec_uid)
+    return match.name
+
+
+async def select_web_chat_target_match(page, target, timeout=30000, aliases=(), target_sec_uid=None):
     """Select one exact target, preferring real conversation rows over page text."""
     normalized_target = " ".join(str(target or "").split())
     candidates = tuple(
@@ -454,13 +470,15 @@ async def select_web_chat_target(page, target, timeout=30000, aliases=(), target
     deadline = loop.time() + max(5.0, min(36.0, timeout / 1000))
 
     if target_sec_uid and await _select_web_chat_target_by_identity(page, target_sec_uid):
-        return normalized_target
+        return TargetMatch(normalized_target, True)
 
     async def choose_visible_row():
         saw_items = False
         scroll_attempts = 0
         stalled = 0
         while True:
+            if scroll_attempts and target_sec_uid and await _select_web_chat_target_by_identity(page, target_sec_uid):
+                return TargetMatch(normalized_target, True)
             items = await page.locator(CONVERSATION_ITEM_SELECTOR).all()
             saw_items = saw_items or bool(items)
             for item in items:
@@ -471,7 +489,7 @@ async def select_web_chat_target(page, target, timeout=30000, aliases=(), target
                 ).strip()
                 if title.casefold() in wanted:
                     if await _click_conversation_row(page, item):
-                        return title
+                        return TargetMatch(title, False)
                     logger.warning(
                         "conversation row clicked but chat editor did not open target=%s",
                         title,
@@ -524,10 +542,10 @@ async def select_web_chat_target(page, target, timeout=30000, aliases=(), target
                 )
                 for result in results:
                     if result is None:
-                        return candidate
+                        return TargetMatch(candidate, True)
                     await _click_search_result(result)
                     if await _wait_for_chat_editor(page):
-                        return candidate
+                        return TargetMatch(candidate, False)
                     logger.warning(
                         "search result clicked but chat editor did not open target=%s",
                         candidate,

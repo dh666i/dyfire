@@ -167,3 +167,44 @@ def test_patrol_waits_for_due_send_and_discards_changes_during_check(fixture):
         row=db.get(TaskProbe,identifier)
         assert row.status=='failed' and json.loads(row.result_json)['error_code']=='context_changed'
         assert db.get(AccountOperation,account_id) is None
+
+
+@pytest.mark.parametrize('legacy',[False,True])
+def test_patrol_history_resumes_exact_round_across_sessions(fixture, legacy):
+    engine,cipher,(owner,account_id,_) = fixture
+    with session_scope(engine) as db:
+        user=db.get(User,owner)
+        db.add(SparkTask(owner_user_id=owner,douyin_account_id=account_id,target_name='另一个好友',
+                         send_time='16:00',message_template='fixture',next_run_at=utc_now()+timedelta(days=1)))
+        db.flush()
+        first=probes.queue_account_patrol(db,user,account_id,batch_size=1)
+        first_id=first.id
+    async def inspect(raw,version,targets,**kwargs):
+        return {'items':[{'task_id':t['task_id'],'name':t['name'],'state':'ready','match':'identity'} for t in targets]}
+    assert asyncio.run(probes.process(engine,cipher,inspect))
+    with session_scope(engine) as db:
+        user=db.get(User,owner)
+        if legacy:
+            previous = db.get(TaskProbe,first_id)
+            previous.patrol_id = previous.patrol_account_id = None
+            result = json.loads(previous.result_json)
+            result['items'][0].pop('match')
+            previous.result_json = json.dumps(result)
+            db.flush()
+        initial=probes.patrol_history(db,user,account_id)
+        assert initial['latest']['id']==first_id and initial['checked']==1 and initial['remaining']==1
+        assert initial['items'][0]['state'] == ('attention' if legacy else 'ready')
+        second=probes.queue_account_patrol(db,user,account_id,cursor=initial['next_cursor'],patrol_id=initial['patrol_id'],batch_size=1)
+        assert second.patrol_id==(first_id if legacy else initial['patrol_id'])
+    with session_scope(engine) as db:
+        pending=probes.patrol_history(db,db.get(User,owner),account_id)
+        assert pending['latest']['status']=='queued' and pending['items']==initial['items']
+    assert asyncio.run(probes.process(engine,cipher,inspect))
+    with session_scope(engine) as db:
+        user=db.get(User,owner)
+        complete=probes.patrol_history(db,user,account_id)
+        assert complete['checked']==2 and complete['remaining']==0
+        assert len({i['task_id'] for i in complete['items']})==2
+        with pytest.raises(Conflict):probes.queue_account_patrol(db,user,account_id,cursor=initial['next_cursor'],patrol_id=initial['patrol_id'])
+        probes.queue_account_patrol(db,user,account_id)
+        assert probes.patrol_history(db,user,account_id)['items']==[]

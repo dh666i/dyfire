@@ -19,7 +19,7 @@ from spark_console.task_targets import (
 
 
 SQLITE_LOCK_TIMEOUT_SECONDS = 10.0
-SQLITE_SCHEMA_VERSION = 27
+SQLITE_SCHEMA_VERSION = 28
 
 
 def _enable_sqlite_wal(cursor) -> None:
@@ -87,6 +87,9 @@ def create_schema(engine: Engine) -> None:
         with engine.begin() as connection:
             connection.execute(text("ALTER TABLE douyin_accounts ADD COLUMN dispatch_key BIGINT"))
     with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE task_probes ADD COLUMN IF NOT EXISTS patrol_id VARCHAR(36)"))
+        connection.execute(text("ALTER TABLE task_probes ADD COLUMN IF NOT EXISTS patrol_account_id VARCHAR(36)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_patrol_owner_account_time ON task_probes (owner_id,patrol_account_id,created_at)"))
         connection.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_douyin_accounts_dispatch_key "
             "ON douyin_accounts (dispatch_key)"
@@ -256,6 +259,7 @@ def _run_sqlite_migrations(connection: Connection) -> None:
         (25, "payment_request_fingerprint", _upgrade_sqlite_payment_request_fingerprint),
         (26, "platform_streak_observations", _upgrade_sqlite_streak_observations),
         (27, "platform_streak_retention_index", _upgrade_sqlite_streak_retention_index),
+        (28, "account_patrol_history", _upgrade_sqlite_patrol_history),
     )
     connection.exec_driver_sql(
         "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -278,6 +282,14 @@ def _run_sqlite_migrations(connection: Connection) -> None:
             "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
             (version, name),
         )
+
+
+def _upgrade_sqlite_patrol_history(connection: Connection) -> None:
+    existing = {r[1] for r in connection.exec_driver_sql("PRAGMA table_info(task_probes)")}
+    for column in ("patrol_id", "patrol_account_id"):
+        if column not in existing:
+            connection.exec_driver_sql(f"ALTER TABLE task_probes ADD COLUMN {column} VARCHAR(36)")
+    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_patrol_owner_account_time ON task_probes (owner_id,patrol_account_id,created_at)")
 
 
 def _upgrade_sqlite_streak_observations(connection: Connection) -> None:

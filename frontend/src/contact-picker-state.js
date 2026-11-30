@@ -150,10 +150,11 @@ export function createContactPickerController({request, wait=abortableDelay, now
     getState: () => state,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     close,
-    open: (accountId, csrf='') => {
+    open: (accountId, csrf='', initialContacts=[]) => {
       close();
-      session = {accountId, csrf, controller:new AbortController(), contacts:new Map(), synced:false, syncing:false};
-      emit(emptyState());
+      const contacts = new Map(initialContacts.filter(contactKey).map(item => [contactKey(item),item]));
+      session = {accountId, csrf, controller:new AbortController(), contacts, synced:false, syncing:false};
+      emit({...emptyState(), selected:new Set(contacts.keys())});
       return load();
     },
     retry: load,

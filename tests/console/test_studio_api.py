@@ -111,6 +111,92 @@ def test_daily_runs_match_beijing_date_across_pages_and_overview_cap(site):
     assert client.get('/api/studio/runs?day=2026-02-30').status_code == 422
 
 
+def test_skip_only_confirmed_slot_with_replay_and_next_day_dispatch(site):
+    from concurrent.futures import ThreadPoolExecutor
+    from zoneinfo import ZoneInfo
+    from spark_console.models import SparkTask, TaskRun
+    from spark_console.scheduler import claim_next_due_task, compute_next_run
+
+    client,(owned,foreign)=site
+    headers={'X-CSRF-Token':client.get('/api/studio').json()['csrf']}
+    engine=client.app.state.engine
+    slot=compute_next_run('00:01',datetime.now(timezone.utc)+timedelta(days=1))
+    with session_scope(engine) as db:
+        def make(account):
+            obj=SparkTask(owner_user_id=db.get(DouyinAccount,account).owner_user_id,douyin_account_id=account,
+                          target_name='same',send_time='00:01',message_template='test',next_run_at=slot)
+            db.add(obj);db.flush()
+            return obj.id
+        task_id,other=make(owned),make(foreign)
+        # The other account cannot dispatch during this scheduler exercise.
+        db.get(SparkTask,other).enabled=False
+    url=f'/api/studio/tasks/{task_id}/skip-next'
+    payload={'scheduled_for':slot.isoformat()}
+    assert client.post(url,json=payload).status_code==403
+    assert client.post(f'/api/studio/tasks/{other}/skip-next',headers=headers,json=payload).status_code==404
+    assert client.post(url,headers=headers,json={'scheduled_for':(slot+timedelta(minutes=1)).isoformat()}).status_code==409
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses=list(pool.map(lambda _:client.post(url,headers=headers,json=payload),range(2)))
+    assert [r.status_code for r in responses]==[200,200]
+    assert responses[0].json()==responses[1].json()
+    resume=datetime.fromisoformat(responses[0].json()['next_run_at'])
+    assert resume==slot+timedelta(days=1)
+    assert resume.astimezone(ZoneInfo('Asia/Shanghai')).strftime('%H:%M')=='00:01'
+    edited = client.post(f'/tasks/{task_id}/edit', data={
+        'csrf_token': headers['X-CSRF-Token'], 'account_id': owned, 'target_name': 'same',
+        'send_time': '00:01', 'message_kind': 'text', 'message_template': 'after skip',
+    }, follow_redirects=False)
+    assert edited.status_code == 303, edited.text
+    reloaded = client.get(f'/api/app/tasks/{task_id}').json()
+    assert reloaded['message'] == 'after skip'
+    assert datetime.fromisoformat(reloaded['next_run_at']) == resume
+    with session_scope(engine) as db:
+        assert db.get(SparkTask,task_id).enabled
+        saved=db.scalars(select(TaskRun).where(TaskRun.task_id==task_id)).one()
+        assert saved.status=='skipped' and saved.attempt==0 and saved.submitted_at is None
+        assert claim_next_due_task(db,slot,'test') is None
+        dispatched=claim_next_due_task(db,resume,'test')
+        assert dispatched.task_id==task_id and dispatched.status=='running'
+        dispatched.status='submitted_unconfirmed';dispatched.submitted_at=resume
+    assert client.post(url,headers=headers,json={'scheduled_for':resume.isoformat()}).status_code==409
+
+
+def test_notice_id_opens_current_result_and_home_prioritises_beyond_first_page(site):
+    from spark_console.models import SparkTask, TaskRun
+    from spark_console.today_sends import day_bounds
+
+    client,(owned,foreign)=site
+    start,_=day_bounds()
+    with session_scope(client.app.state.engine) as db:
+        owner=db.get(DouyinAccount,owned).owner_user_id
+        tasks=[SparkTask(owner_user_id=owner,douyin_account_id=owned,target_name=f'好友{i:03}',
+                         send_time='09:30',message_template='test') for i in range(113)]
+        db.add_all(tasks); db.flush()
+        for i,t in enumerate(tasks[:-1]):
+            db.add(TaskRun(task_id=t.id,scheduled_for=start+timedelta(minutes=600+i),status='success'))
+        issue=TaskRun(task_id=tasks[-1].id,status='submitted_unconfirmed',scheduled_for=start+timedelta(minutes=1))
+        db.add(issue);db.flush()
+        run_id,task_id=issue.id,issue.task_id
+    dashboard=client.get('/api/app/bootstrap').json()
+    assert task_id not in [task['id'] for task in dashboard['tasks']]
+    assert run_id not in [run['id'] for run in dashboard['runs']]
+    assert len(dashboard['home_tasks'])==9 and dashboard['home_tasks'][0]['today_run']['id']==run_id
+    url=next(item['url'] for item in client.get('/api/attention').json()['items'] if '发送待确认' in item['title'])
+    assert url=='/runs?run_id='+run_id
+    with session_scope(client.app.state.engine) as db:
+        run=db.get(TaskRun,run_id);run.status='success';run.stage='reconciled'
+        other_task=SparkTask(owner_user_id=db.get(DouyinAccount,foreign).owner_user_id,douyin_account_id=foreign,
+            target_name='好友112',send_time='09:30',message_template='test')
+        db.add(other_task);db.flush()
+        other_run=TaskRun(task_id=other_task.id,scheduled_for=start,status='failed')
+        db.add(other_run);db.flush();foreign_id=other_run.id
+    old_url={'run_id':run_id,'status':'submitted_unconfirmed','q':'旧名称','day':'2020-01-01'}
+    item=client.get('/api/studio/runs',params=old_url).json()['items'][0]
+    assert item['id']==run_id and item['status']=='success' and item['reconciled']
+    assert client.get('/api/studio/runs',params={'run_id':foreign_id}).json()['items']==[]
+    assert any(i['url']==url and '已核实' in i['title'] for i in client.get('/api/attention').json()['items'])
+
+
 def test_free_user_can_create_one_task_but_second_and_batch_are_blocked(free_site):
     client, account_id = free_site
     state = client.get('/api/studio').json()
