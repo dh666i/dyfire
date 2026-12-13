@@ -11,7 +11,12 @@ import threading
 import time
 from urllib.parse import urlencode
 
-IMAGE='ghcr.io/dh666i/dyfire'
+if __package__:
+    from . import cnb
+else:
+    import cnb
+
+IMAGE = cnb.GHCR
 
 
 class DockerConnection(http.client.HTTPConnection):
@@ -91,7 +96,8 @@ def _present(image):
 
 
 def pull(image,layers,publish,*,timeout=3600):
-    if not re.fullmatch(re.escape(IMAGE)+r'@sha256:[a-f0-9]{64}',str(image)):raise ValueError('镜像摘要无效')
+    if not cnb.pinned(image):
+        raise ValueError('镜像摘要无效')
     deadline=time.monotonic()+timeout
     for attempt in range(1,4):
         # A previous connection may have ended after Docker completed the
@@ -103,18 +109,6 @@ def pull(image,layers,publish,*,timeout=3600):
                      'layers_ready':len(layers),'layers_total':len(layers),'bytes_per_second':0,
                      'idle_seconds':0,'attempt':attempt})
             return
-        if attempt == 1 and layers and timeout > 60 and os.environ.get('DYFIRE_DEPLOY_DIR'):
-            try:
-                if __package__:
-                    from .gitee_cache import prefetch
-                else:
-                    from gitee_cache import prefetch
-                prefetch(layers, publish, deadline-60)
-            except Exception:
-                # The accelerator is optional. Keep the original Docker digest check
-                # and never expose a CDN URL or local credential in the admin UI.
-                publish({'percent':None,'label':'Gitee 缓存不可用，继续从 GHCR 下载',
-                         'source':'ghcr','attempt':attempt})
         try:
             return _pull_once(image,layers,lambda state:publish({**state,'attempt':attempt}),timeout=max(1,deadline-time.monotonic()))
         except (OSError,RuntimeError,TimeoutError):
@@ -125,12 +119,14 @@ def pull(image,layers,publish,*,timeout=3600):
 
 
 def _pull_once(image,layers,publish,*,timeout=3600):
-    if not re.fullmatch(re.escape(IMAGE)+r'@sha256:[a-f0-9]{64}',str(image)):raise ValueError('镜像摘要无效')
+    if not cnb.pinned(image):
+        raise ValueError('镜像摘要无效')
     connection=DockerConnection('docker',timeout=timeout)
     updates=queue.Queue(maxsize=64);stop=threading.Event();progress=Progress(layers)
     def reader():
         try:
-            auth=base64.urlsafe_b64encode(json.dumps(registry_auth()).encode()).decode()
+            credentials = registry_auth() if image.startswith(IMAGE + '@') else {}
+            auth=base64.urlsafe_b64encode(json.dumps(credentials).encode()).decode()
             connection.request('POST','/images/create?'+urlencode({'fromImage':image}),headers={'X-Registry-Auth':auth,'Content-Length':'0'})
             response=connection.getresponse()
             if response.status!=200:raise RuntimeError('镜像仓库或 Docker Engine 拒绝下载')

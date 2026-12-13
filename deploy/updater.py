@@ -19,8 +19,10 @@ import subprocess
 import time
 import urllib.request
 try:
+    from deploy import cnb
     from deploy.update_transaction import Journal, atomic_json, atomic_text, TERMINAL
 except ModuleNotFoundError:
+    import cnb
     from update_transaction import Journal, atomic_json, atomic_text, TERMINAL
 
 ROOT = Path(os.environ.get('DYFIRE_DEPLOY_DIR', '/opt/dyfire')).resolve()
@@ -28,7 +30,7 @@ DATA_DIR = Path(os.environ.get('DYFIRE_DATA_DIR', ROOT / 'data')).resolve()
 QUEUE = ROOT / 'updates'
 STATE = {}
 REPOSITORY = 'dh666i/dyfire'
-IMAGE = 'ghcr.io/dh666i/dyfire'
+IMAGE = cnb.GHCR
 LEGACY_COMPATIBILITY = {'api': 1, 'browser': 1, 'database': 1}
 GITHUB_API = 'https://api.github.com/repos/' + REPOSITORY
 SERVICES = ['spark-web', 'spark-auth', 'spark-worker', 'spark-monitor']
@@ -41,8 +43,7 @@ _RELEASE_CACHE = {}
 _LAYER_CACHE = {}
 
 
-def pinned_image(value):
-    return bool(re.fullmatch(re.escape(IMAGE) + r'@sha256:[a-f0-9]{64}', str(value or '')))
+pinned_image = cnb.pinned
 
 
 def service_images(record):
@@ -106,30 +107,24 @@ def release_for_target(target, operation_id=''):
     return release
 
 
-def layer_manifest(digest, accept):
-    key = ROOT / 'secrets/gitee-cache.pem'
-    if key.is_file():
+def layer_manifest(digest, accept, domestic=False):
+    if domestic:
         try:
-            try:
-                from deploy.gitee_cache import manifest
-            except ModuleNotFoundError:
-                from gitee_cache import manifest
-            return manifest(key, digest)
-        except Exception:
-            # The mirror cannot change the digest or block the normal registry path.
+            return cnb.manifest(digest)[1]
+        except (OSError, ValueError, KeyError):
             pass
     return registry('/v2/'+REPOSITORY+'/manifests/'+digest, accept=accept)[0]
 
 
 def image_layers(image):
     """Read compressed layer descriptors from this repository's fixed digest."""
-    if not re.fullmatch(re.escape(IMAGE)+r'@sha256:[a-f0-9]{64}', str(image)):
-        raise ValueError('镜像摘要无效')
-    if image in _LAYER_CACHE:
-        return _LAYER_CACHE[image]
+    key = cnb.digest_of(image)
+    domestic = image.startswith(cnb.IMAGE + '@')
+    if key in _LAYER_CACHE:
+        return _LAYER_CACHE[key]
     accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
     if QUEUE.is_dir():write_state()
-    manifest = layer_manifest(image.split('@',1)[1], accept)
+    manifest = layer_manifest(key, accept, domestic)
     if 'manifests' in manifest:
         import platform
         architecture={'x86_64':'amd64','aarch64':'arm64','AMD64':'amd64'}.get(platform.machine(),platform.machine())
@@ -137,7 +132,7 @@ def image_layers(image):
         if selected is None or not re.fullmatch(r'sha256:[a-f0-9]{64}',str(selected.get('digest'))):
             raise ValueError('当前服务器没有匹配的发行镜像')
         if QUEUE.is_dir():write_state()
-        manifest = layer_manifest(selected['digest'], accept)
+        manifest = layer_manifest(selected['digest'], accept, domestic)
     layers=manifest.get('layers')
     if not isinstance(layers,list) or not layers:
         raise ValueError('镜像层信息不可用')
@@ -147,7 +142,7 @@ def image_layers(image):
         if not re.fullmatch(r'sha256:[a-f0-9]{64}',str(digest)) or type(size) is not int or not 0<=size<=10*1024**3:
             raise ValueError('镜像层信息无效')
         result[digest]=size
-    _LAYER_CACHE[image]=result
+    _LAYER_CACHE[key]=result
     return result
 
 
@@ -218,10 +213,10 @@ def _inspect_container(container_id):
 
 def _image_matches(actual, expected):
     """Match a pinned image against Docker's Config.Image or RepoDigests."""
-    if not re.fullmatch(re.escape(IMAGE) + r'@sha256:[a-f0-9]{64}', expected or ''):
+    if not pinned_image(expected):
         return False
     values = [actual.get('image', ''), *(actual.get('repo_digests') or [])]
-    return expected in values
+    return any(pinned_image(value) and cnb.digest_of(value) == cnb.digest_of(expected) for value in values)
 
 
 def runtime_report(expected_version=None, expected_image=None, services=None):
@@ -444,7 +439,7 @@ def rollback_versions(current_version, limit=3):
         if not candidate or version(candidate) >= version(current_version):
             continue
         image = item.get('release_image')
-        if not re.fullmatch(re.escape(IMAGE) + r'@sha256:[a-f0-9]{64}', image or ''):
+        if not pinned_image(image):
             continue
         result.append({**item, 'version': candidate, 'schema': item.get('schema', 1),
                        'url': item.get('release_url', ''),
@@ -617,7 +612,7 @@ def install(target, operation_id=''):
         raise ValueError('版本已变化或不高于当前版本，请重新检查更新')
     if current.get('schema') != release['schema']:
         raise ValueError('数据结构不兼容')
-    if not re.fullmatch(re.escape(IMAGE) + r'@sha256:[a-f0-9]{64}', current['image']):
+    if not pinned_image(current['image']):
         raise ValueError('当前安装记录不是本仓库的固定镜像')
     data_dir = resolve_data_dir()
     required = sum(p.stat().st_size for p in data_dir.rglob('*') if p.is_file() and not any(part in ('backups', 'snapshots') for part in p.relative_to(data_dir).parts))
@@ -701,7 +696,7 @@ def install_web(target, operation_id=''):
     installed_compatibility = current.get('compatibility', LEGACY_COMPATIBILITY)
     if required != installed_compatibility:
         raise ValueError('该版本需要同步升级执行服务，请选择完整更新')
-    if not re.fullmatch(re.escape(IMAGE) + r'@sha256:[a-f0-9]{64}', web_current.get('image', '')):
+    if not pinned_image(web_current.get('image')):
         raise ValueError('当前 Web 安装记录不是本仓库的固定镜像')
     checkpoint(operation_id, previous=current, previous_web=web_current, stage='pulling')
     write_state(phase='web_pulling', message='正在下载 Web 版本', operation_id=operation_id,
@@ -763,7 +758,7 @@ def rollback(target='', operation_id=''):
     if selected is None:
         raise ValueError('没有可用的安全回滚版本')
     if (current.get('schema') != selected.get('schema', 1)
-            or not re.fullmatch(re.escape(IMAGE) + r'@sha256:[a-f0-9]{64}', current.get('image', ''))):
+            or not pinned_image(current.get('image'))):
         raise ValueError('当前安装记录不是本仓库的固定镜像')
     data_dir = resolve_data_dir()
     assert_no_active_operations(data_dir)
@@ -828,7 +823,7 @@ def component_status(item, current, web_current):
                   and current.get('compatibility', LEGACY_COMPATIBILITY)
                   == item.get('compatibility', LEGACY_COMPATIBILITY))
     return dict(component_versions={'web': web_current['version'], 'browser': current['version']},
-        component_update_available=any(images[name] != desired[name] for name in SERVICES)
+        component_update_available=any(cnb.digest_of(images[name]) != cnb.digest_of(desired[name]) for name in SERVICES)
             and version(item['version']) >= version(web_current['version']),
         web_update_available=version(item['version']) > version(web_current['version']),
         web_update_allowed=compatible,

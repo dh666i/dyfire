@@ -8,6 +8,21 @@ from types import SimpleNamespace
 import pytest
 
 
+def test_snapshot_empty_wal_is_equivalent_but_nonempty_log_is_checked(tmp_path):
+    from deploy import snapshot_inventory
+    folder = tmp_path/'data'
+    folder.mkdir()
+    with sqlite3.connect(folder/'spark.db') as db:
+        db.execute('CREATE TABLE sample (id INTEGER)')
+    db.close()
+    snapshot_inventory.seal_snapshot(tmp_path)
+    wal = folder/'spark.db-wal'
+    wal.touch()
+    assert snapshot_inventory.verify_snapshot(tmp_path)['verified']
+    wal.write_bytes(b'not an empty WAL')
+    assert not snapshot_inventory.verify_snapshot(tmp_path)['verified']
+
+
 @pytest.fixture
 def host(tmp_path,monkeypatch):
     if sys.platform=='win32':
