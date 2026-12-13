@@ -42,6 +42,14 @@ def verify_snapshot(path):
     try:
         expected=json.loads((path/'manifest.json').read_text())
         actual=snapshot_report(path)
+        # SQLite can create an empty WAL on a read-only integrity check.
+        # Normalize only the exact empty-file record, including old manifests.
+        empty_wal={'bytes':0,'sha256':hashlib.sha256(b'').hexdigest()}
+        for report in (expected,actual):
+            if not isinstance(report,dict) or not isinstance(report.get('files'),dict):
+                return {'verified':False,'legacy':False}
+            if report['files'].get('data/spark.db-wal')==empty_wal:
+                del report['files']['data/spark.db-wal']
         return {'verified':expected==actual,'legacy':False}
     except FileNotFoundError:return {'verified':False,'legacy':True}
     except (OSError,ValueError,sqlite3.Error):return {'verified':False,'legacy':False}

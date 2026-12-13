@@ -106,6 +106,21 @@ def release_for_target(target, operation_id=''):
     return release
 
 
+def layer_manifest(digest, accept):
+    key = ROOT / 'secrets/gitee-cache.pem'
+    if key.is_file():
+        try:
+            try:
+                from deploy.gitee_cache import manifest
+            except ModuleNotFoundError:
+                from gitee_cache import manifest
+            return manifest(key, digest)
+        except Exception:
+            # The mirror cannot change the digest or block the normal registry path.
+            pass
+    return registry('/v2/'+REPOSITORY+'/manifests/'+digest, accept=accept)[0]
+
+
 def image_layers(image):
     """Read compressed layer descriptors from this repository's fixed digest."""
     if not re.fullmatch(re.escape(IMAGE)+r'@sha256:[a-f0-9]{64}', str(image)):
@@ -114,7 +129,7 @@ def image_layers(image):
         return _LAYER_CACHE[image]
     accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
     if QUEUE.is_dir():write_state()
-    manifest, _ = registry('/v2/'+REPOSITORY+'/manifests/'+image.split('@',1)[1],accept=accept)
+    manifest = layer_manifest(image.split('@',1)[1], accept)
     if 'manifests' in manifest:
         import platform
         architecture={'x86_64':'amd64','aarch64':'arm64','AMD64':'amd64'}.get(platform.machine(),platform.machine())
@@ -122,7 +137,7 @@ def image_layers(image):
         if selected is None or not re.fullmatch(r'sha256:[a-f0-9]{64}',str(selected.get('digest'))):
             raise ValueError('当前服务器没有匹配的发行镜像')
         if QUEUE.is_dir():write_state()
-        manifest,_=registry('/v2/'+REPOSITORY+'/manifests/'+selected['digest'],accept=accept)
+        manifest = layer_manifest(selected['digest'], accept)
     layers=manifest.get('layers')
     if not isinstance(layers,list) or not layers:
         raise ValueError('镜像层信息不可用')

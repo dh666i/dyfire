@@ -1,0 +1,67 @@
+name: Sync verified release to Gitee
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      GITEE_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag to sync (defaults to latest)
+        type: string
+        required: false
+permissions:
+  contents: read
+  packages: read
+  actions: read
+concurrency:
+  group: dyfire-gitee
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.repository == 'dh666i/dyfire' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check mirror configuration
+        id: config
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "::warning::GITEE_TOKEN is missing. GHCR remains available."
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then exit 1; fi
+            exit 0
+          fi
+          if [ -z "$TAG" ]; then
+            TAG="$(gh api repos/dh666i/dyfire/releases/latest --jq .tag_name)"
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.config.outputs.tag
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: steps.config.outputs.tag
+        with:
+          python-version: '3.12'
+      - name: Install cache encryption dependency
+        if: steps.config.outputs.tag
+        run: |
+          python -m pip install --only-binary=:all: 'cryptography==50.0.0'
+      - name: Mirror main, release notes and encrypted image layers
+        if: steps.config.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          DYFIRE_GITEE_PUBLIC_KEY: ${{ vars.DYFIRE_GITEE_PUBLIC_KEY }}
+          TAG: ${{ steps.config.outputs.tag }}
+        run: python -m scripts.gitee_mirror "$TAG"

@@ -103,6 +103,18 @@ def pull(image,layers,publish,*,timeout=3600):
                      'layers_ready':len(layers),'layers_total':len(layers),'bytes_per_second':0,
                      'idle_seconds':0,'attempt':attempt})
             return
+        if attempt == 1 and layers and timeout > 60 and os.environ.get('DYFIRE_DEPLOY_DIR'):
+            try:
+                if __package__:
+                    from .gitee_cache import prefetch
+                else:
+                    from gitee_cache import prefetch
+                prefetch(layers, publish, deadline-60)
+            except Exception:
+                # The accelerator is optional. Keep the original Docker digest check
+                # and never expose a CDN URL or local credential in the admin UI.
+                publish({'percent':None,'label':'Gitee 缓存不可用，继续从 GHCR 下载',
+                         'source':'ghcr','attempt':attempt})
         try:
             return _pull_once(image,layers,lambda state:publish({**state,'attempt':attempt}),timeout=max(1,deadline-time.monotonic()))
         except (OSError,RuntimeError,TimeoutError):

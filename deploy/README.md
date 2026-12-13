@@ -10,6 +10,17 @@
 4. 每个可更新发行版使用 `vX.Y.Z` 标签。main 同一提交的质量门禁、两类候选容器验收和安全扫描通过后，标签工作流直接提升已验证摘要并发布 Release，不重新构建。发行说明包含 `dyfire-manifest` JSON 注释，记录与镜像实际一致的版本、组件摘要及兼容协议。草稿和预发行版永不参与自动更新。
 5. 复制 `dyfire-updater.service` 到 systemd 服务目录并启用。没有完成上述配置，网页保持“更新服务暂未连接”。
 
+## 可选的 Gitee 下载加速
+
+GitHub 继续负责构建、检查和发布。正式发布成功后，`gitee.yml` 将主分支、当次标签和更新说明同步到 [Gitee](https://gitee.com/chichiai/dyfire)。可以从 main 手动运行 **Sync verified release to Gitee** 补传最新正式版。同步只做快进，遇到两端历史分叉时停止。
+
+- 在 GitHub 仓库的 Actions Secrets 中配置 `GITEE_TOKEN`，仅给目标仓库的代码推送与 Release 管理权限。过期后在此处更换。原令牌不下发到服务器。
+- 成都宿主机使用 Docker 的 containerd 镜像存储、`ctr` 和 Python `cryptography`。宿主机独立生成 X25519 密钥并以 0600 模式保存到 `/opt/dyfire/secrets/gitee-cache.pem`。仅把 32 字节原始公钥的 Base64 值填入 GitHub Actions 变量 `DYFIRE_GITEE_PUBLIC_KEY`。未设置公钥时只同步代码和说明。
+- 同步加密的 OCI 清单和 64 KiB 至 512 MiB 的压缩层，每片最多 32 MiB 加密前数据。按公钥、摘要和序号复用附件。`dyfire-cache-v1` 为更新器保留的预发布，超过 920 MB 预算时仅回收其中不再被当前版本引用的自动生成分片。其他附件、正式 Release 和 Git 标签均保留。
+- 更新器只读取本机缺失的层。每片经过认证解密，整层通过原发布 SHA-256 校验后才导入，Docker 最后核对固定摘要。Gitee 失败或缺少依赖时由 GHCR 继续下载。GitHub 与 GHCR 的访问仍需保留。新建仓库或授权过期后，应从服务器实际验证一个附件的下载和解密。
+
+## 更新过程
+
 更新过程：从固定仓库读取版本 → 校验版本与数据结构 → 检查扫码/发送及空间 → 从运行中的 Web 容器解析 `/data` 主机绑定目录 → 下载固定镜像 → 停止写入服务 → 生成部署前快照 → 启动新版本 → 校验健康与实际版本。镜像拉取最多等待 1 小时，停止/启动服务等本机操作最多等待 10 分钟。失败恢复旧镜像。不会自动恢复旧数据库，避免回滚执行记录后重复发送。完整更新和回滚都会在下载前、停止服务前检查活跃发送与扫码会话；发现任一操作进行中就拒绝切换，不中断现有抖音登录态或消息任务。
 
 管理员也可以选择 Web-only 更新：只拉取并重建 `spark-web` 容器，保留 `spark-auth`、`spark-worker` 和 `spark-monitor` 的进程与镜像不变。此模式只适用于兼容的前端/API 改动；需要更新执行服务的版本使用完整更新。Web-only 版本记录在 `web-installed.json`，不覆盖完整服务的 `installed.json`。启用 [Web 切换](../docs/web-handoff.md) 后，临时候选先通过健康与版本检查再接流量；整个过程不在服务器构建镜像。
