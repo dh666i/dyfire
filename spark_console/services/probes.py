@@ -6,6 +6,7 @@ from spark_console.models import (TaskProbe,SparkTask,SparkTaskTargetIdentity,Ta
 from spark_console.db import session_scope
 from spark_console.services import NotFound,Conflict,ValidationError
 from spark_console.services.audits import AuditService
+from spark_console.receipts import platform_message_id
 from spark_console.services.accounts import AccountService
 from spark_console.services.account_health import acquire,release,snapshot,is_relogging
 
@@ -133,6 +134,24 @@ def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10,patrol_id=
     return row
 
 
+def _receipt_id(run, task, uid):
+    if not run or run.task_id != task.id or not uid or not run.receipt_json:
+        return None
+    try:
+        receipt = json.loads(run.receipt_json)
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(receipt, dict) or receipt.get('run_id') != run.id
+            or receipt.get('task_id') != task.id or receipt.get('schema', 1) not in (1, 2)):
+        return None
+    # Existing v1 records have no account/target binding. Never downgrade
+    # a partially written v2 receipt to the v1 rules.
+    if receipt.get('schema') == 2 or 'target_uid' in receipt or 'account_id' in receipt:
+        if receipt.get('account_id') != task.douyin_account_id or receipt.get('target_uid') != uid:
+            return None
+    return platform_message_id(receipt.get('message_id'))
+
+
 async def process(engine,cipher,reader=None):
     from spark_console.read_only_probe import inspect_task
     now=utc_now();raw=None;identifier=None;account_id=None
@@ -163,8 +182,7 @@ async def process(engine,cipher,reader=None):
         binding=db.get(SparkTaskTargetIdentity,task.id);uid=binding.sec_uid if binding else ''
         identity=db.get(DouyinAccountIdentity,account.id)
         run=db.get(TaskRun,row.run_id) if row.run_id else None
-        receipt=json.loads(run.receipt_json) if run and run.receipt_json else {}
-        msg_id=receipt.get('message_id') if receipt.get('run_id')==row.run_id and receipt.get('task_id')==task.id else None
+        msg_id = _receipt_id(run, task, uid)
         try:
             raw=AccountService(db,cipher,AuditService(db)).decrypt_for_worker(account.id)
         except Exception:
@@ -196,6 +214,10 @@ async def process(engine,cipher,reader=None):
                     remaining=max(0,payload.get('total',checked)-checked),has_more=payload.get('has_more',False))
             if row.kind=='reconcile':
                 run=db.get(TaskRun,row.run_id)
+                binding = db.get(SparkTaskTargetIdentity, row.task_id)
+                if msg_id and (not task or task.douyin_account_id != account_id or not binding
+                               or binding.sec_uid != uid or _receipt_id(run, task, uid) != msg_id):
+                    result = {'error_code': 'context_changed', 'summary': '账号、好友或回执已变化，核对结果未应用'}
                 if run and run.status=='submitted_unconfirmed' and msg_id and not result.get('error_code') and result.get('delivery')=='message_id_found' and result.get('checks',{}).get('identity') and result.get('checks',{}).get('stable_target'):
                     from spark_console.scheduler import finish_run
                     finish_run(run,'success','reconciled',utc_now());AuditService(db).write(row.actor_id,'run.reconciled','task_run',run.id)

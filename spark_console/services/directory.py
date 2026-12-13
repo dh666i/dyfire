@@ -1,7 +1,7 @@
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import select, update, delete, exists, not_, or_, func, text
+from sqlalchemy import select, update, delete, exists, not_, or_, func, text, case
 from sqlalchemy.orm import aliased
 from core.avatars import safe_avatar_url
 from core.chat_errors import WebChatLoginRequiredError
@@ -18,6 +18,7 @@ from spark_console.services.streaks import record_observations
 AUTO_DIRECTORY_SYNC_INTERVAL = timedelta(hours=24)
 AUTO_DIRECTORY_SYNC_LIMIT = 100
 AUTO_DIRECTORY_QUEUE_LIMIT = 4
+DIRECTORY_LEASE_SECONDS = 145
 AUTO_DIRECTORY_MARKER = '_automatic_directory_sync'
 
 
@@ -44,33 +45,75 @@ def save_profile(db, account, values):
     profile.synced_at = utc_now()
 
 
+def _contact_rows(db, account_id, uids):
+    keys = list(uids)
+    result = {}
+    for start in range(0, len(keys), 300):
+        rows = db.scalars(select(DouyinContactIdentity).where(
+            DouyinContactIdentity.account_id == account_id,
+            DouyinContactIdentity.sec_uid.in_(keys[start:start + 300])))
+        result.update((row.sec_uid, row) for row in rows)
+    return result
+
+
+def _update_identity(identity, item):
+    for field in ("nickname", "remark_name", "short_id", "unique_id"):
+        value = str(item.get(field) or "").strip()
+        if value:
+            value = value[:64 if field == "short_id" else 128 if field == "unique_id" else 256]
+            if getattr(identity, field) != value:
+                setattr(identity, field, value)
+
+
+def refresh_known_contacts(db, account_id, contacts, streaks):
+    """Piggyback on a verified send without adding people from unrelated results."""
+    uids = {item["sec_uid"] for item in (*contacts, *streaks) if item.get("sec_uid")}
+    known = _contact_rows(db, account_id, uids)
+    for item in contacts:
+        row = known.get(item.get("sec_uid"))
+        if row is not None:
+            _update_identity(row, item)
+    observed = [item for item in streaks if item.get("sec_uid") in known]
+    if observed:
+        record_observations(db, account_id, observed)
+
+
 def save_contacts(db, account_id, items):
+    rows = []
     for item in items:
         name = str(item.get("name") or item.get("remark_name") or item.get("nickname") or "").strip()[:256]
-        uid = str(item.get("sec_uid") or "").strip()[:256]
-        if not name:
-            continue
-        if not db.get(DouyinConversation, (account_id, name)):
-            db.add(DouyinConversation(account_id=account_id, display_name=name))
+        uid = str(item.get("sec_uid") or "").strip()
+        if name and len(uid) <= 256:
+            rows.append((name, uid, item))
+    if not rows:
+        return
+    names = {name for name, _, _ in rows}
+    uids = {uid for _, uid, _ in rows if uid}
+    existing = set(db.scalars(select(DouyinConversation.display_name).where(
+        DouyinConversation.account_id == account_id, DouyinConversation.display_name.in_(names))))
+    for name in sorted(names - existing):
+        db.add(DouyinConversation(account_id=account_id, display_name=name))
+    identities = _contact_rows(db, account_id, uids)
+    avatars = {row.sec_uid: row for row in db.scalars(select(DouyinContactAvatar).where(
+        DouyinContactAvatar.account_id == account_id, DouyinContactAvatar.sec_uid.in_(uids)))}
+    for name, uid, item in rows:
         if not uid:
             continue
-        identity = db.get(DouyinContactIdentity, (account_id, uid))
-        if identity is None:
-            identity = DouyinContactIdentity(account_id=account_id, sec_uid=uid)
-            db.add(identity)
-        for field in ("nickname", "remark_name", "short_id", "unique_id"):
-            if item.get(field):
-                setattr(identity, field, str(item[field])[:64 if field == 'short_id' else 128 if field == 'unique_id' else 256])
+        if uid not in identities:
+            identities[uid] = DouyinContactIdentity(account_id=account_id, sec_uid=uid)
+            db.add(identities[uid])
+        identity = identities[uid]
+        _update_identity(identity, item)
         if not identity.nickname and not identity.remark_name:
             identity.nickname = name
         url = safe_avatar_url(item.get("avatar_url"))
-        if url:
-            avatar = db.get(DouyinContactAvatar, (account_id, uid))
-            if avatar is None:
-                db.add(DouyinContactAvatar(account_id=account_id, sec_uid=uid, avatar_url=url))
-            else:
-                avatar.avatar_url = url
-                avatar.updated_at = utc_now()
+        if url and uid not in avatars:
+            avatars[uid] = DouyinContactAvatar(account_id=account_id, sec_uid=uid, avatar_url=url)
+            db.add(avatars[uid])
+        elif url and avatars[uid].avatar_url != url:
+            avatars[uid].avatar_url = url
+            avatars[uid].updated_at = utc_now()
+
 
 
 def task_avatar_map(db, tasks):
@@ -205,11 +248,24 @@ async def process_directory_job(engine, cipher, reader=None):
         db.execute(update(ContactDirectoryJob).where(ContactDirectoryJob.status.in_(["queued", "running"]),
             ContactDirectoryJob.created_at < now - timedelta(minutes=5)).values(status="failed", error="同步超时，请重试", finished_at=now))
         db.execute(delete(ContactDirectoryJob).where(ContactDirectoryJob.finished_at < now - timedelta(days=7)))
-        job = db.scalar(select(ContactDirectoryJob).where(ContactDirectoryJob.status == "queued").order_by(ContactDirectoryJob.created_at).limit(1))
+        # Skip busy accounts instead of blocking the entire queue behind its head.
+        # A due send also takes priority over a directory refresh on that account.
+        job = db.scalar(select(ContactDirectoryJob).where(
+            ContactDirectoryJob.status == "queued",
+            ~exists().where(AccountOperation.account_id == ContactDirectoryJob.account_id,
+                            AccountOperation.expires_at > now),
+            ~exists().where(TaskRun.task_id == SparkTask.id, TaskRun.status == "running",
+                            SparkTask.douyin_account_id == ContactDirectoryJob.account_id),
+            ~exists().where(SparkTask.douyin_account_id == ContactDirectoryJob.account_id,
+                            SparkTask.enabled.is_(True),
+                            SparkTask.next_run_at <= now + timedelta(seconds=DIRECTORY_LEASE_SECONDS),
+                            SparkTask.next_run_at >= now - timedelta(minutes=20)),
+            ~exists().where(DouyinLoginSession.account_id == ContactDirectoryJob.account_id,
+                            DouyinLoginSession.slot.is_not(None), DouyinLoginSession.expires_at > now,
+                            DouyinLoginSession.status.in_(("queued", "loading_qr", "awaiting_scan", "confirming"))),
+        ).order_by(case((ContactDirectoryJob.result_json.is_(None), 0), else_=1),
+                   ContactDirectoryJob.created_at, ContactDirectoryJob.id).limit(1))
         if not job:
-            return False
-        # Give active sends priority; this job is read-only and never refreshes cookies.
-        if db.scalar(select(TaskRun.id).join(SparkTask).where(SparkTask.douyin_account_id == job.account_id, TaskRun.status == "running").limit(1)):
             return False
         account = db.get(DouyinAccount, job.account_id)
         user = db.get(User, job.owner_user_id)
@@ -219,7 +275,7 @@ async def process_directory_job(engine, cipher, reader=None):
         if account.validation_state in BLOCKED:
             job.status, job.error, job.finished_at = 'failed', '请先完成账号复核或登录验证，再同步好友', now
             return True
-        if is_relogging(db, account.id) or not acquire(db, account.id, job.id, 'directory', now, 145):
+        if is_relogging(db, account.id) or not acquire(db, account.id, job.id, 'directory', now, DIRECTORY_LEASE_SECONDS):
             return False
         claimed = db.execute(update(ContactDirectoryJob).where(ContactDirectoryJob.id == job.id, ContactDirectoryJob.status == "queued")
                              .values(status="running", started_at=now))
@@ -243,7 +299,6 @@ async def process_directory_job(engine, cipher, reader=None):
     reading = asyncio.create_task(asyncio.wait_for(operation, timeout=120))
     try:
         # Login takes priority over optional directory sync; relinquish the browser promptly.
-        from spark_console.models import DouyinLoginSession
         from spark_console.services.scan_sessions import ACTIVE_STATUSES
         while not reading.done():
             await asyncio.wait({reading}, timeout=1.5)
@@ -251,6 +306,7 @@ async def process_directory_job(engine, cipher, reader=None):
                 break
             with session_scope(engine) as db:
                 pending_login = db.scalar(select(DouyinLoginSession.id).where(
+                    DouyinLoginSession.account_id == account_id, DouyinLoginSession.expires_at > utc_now(),
                     DouyinLoginSession.slot.is_not(None), DouyinLoginSession.status.in_(ACTIVE_STATUSES)).limit(1))
                 if pending_login:
                     job = db.get(ContactDirectoryJob, job_id)
@@ -264,7 +320,11 @@ async def process_directory_job(engine, cipher, reader=None):
             account = db.get(DouyinAccount, account_id)
             if not job or job.status != "running":
                 return True
-            if not account or (account.encrypted_cookies, account.cookie_nonce, account.cookie_version) != (expected_cookies, expected_nonce, expected_version):
+            lease = db.get(AccountOperation, account_id)
+            if (not account or not lease or lease.token != job_id
+                    or lease.expires_at.replace(tzinfo=timezone.utc) <= utc_now()
+                    or is_relogging(db, account_id)
+                    or (account.encrypted_cookies, account.cookie_nonce, account.cookie_version) != (expected_cookies, expected_nonce, expected_version)):
                 job.status, job.error = "failed", "登录状态已更新，请重新同步"
             else:
                 save_contacts(db, account_id, result["items"])

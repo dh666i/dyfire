@@ -6,8 +6,8 @@ import asyncio
 import inspect
 from dataclasses import dataclass
 
+from core.message_rows import ROW_EVIDENCE
 from core.web_chat import CHAT_EDITOR_SELECTOR
-
 
 DOUYIN_SPARK_STICKER = "续火花"
 
@@ -58,105 +58,56 @@ class NativeStickerSendResult:
     message_id: str | None = None
 
 
-# The snapshot is deliberately based on outgoing message containers rather
-# than visible text. A native sticker may have no text node at all.
-_SNAPSHOT_SCRIPT = r"""
-() => {
+# DOM layout changes (including an opening/closing picker) are not receipts.
+# Compare only outgoing media rows and never store fallback keys as platform IDs.
+_STICKER_ROWS = r"""() => {
   const root = document.querySelector('#sub-app') || document.body;
   if (!root) return [];
-  const selector = [
-    '[data-message-id]', '[data-msg-id]', '[data-msgid]',
-    '[data-client-message-id]', '[data-server-message-id]',
-    '[data-e2e*="msg"]', '[class*="message"]', '[class*="Message"]',
-    '[class*="bubble"]', '[class*="Bubble"]', 'li[role="listitem"]'
-  ].join(',');
-  const editors = '[contenteditable="true"], textarea, [class*="chat-input-"], [class*="messageEditor"]';
-  const marker = (node) => {
-    const values = [];
-    for (let current = node, depth = 0; current && current !== root && depth < 8; current = current.parentElement, depth += 1) {
-      values.push(current.className || '', current.getAttribute('data-testid') || '',
-        current.getAttribute('data-direction') || '', current.getAttribute('data-owner') || '',
-        current.getAttribute('data-is-self') || '', current.getAttribute('data-self') || '');
-    }
-    return values.join(' ').toLowerCase();
-  };
-  const outgoing = (node) => {
-    const value = marker(node);
-    if (/(^|[\s_-])(incoming|received|other|left)([\s_-]|$)/.test(value)) return false;
-    if (/(^|[\s_-])(outgoing|sent|mine|self|right)([\s_-]|$)/.test(value) || /(is-self|from-me|message-right)/.test(value)) return true;
-    const rect = node.getBoundingClientRect();
-    if (!rect.width || !rect.height) return false;
-    const editor = root.querySelector(editors);
-    const reference = editor && editor.getBoundingClientRect().width ? editor.getBoundingClientRect() : root.getBoundingClientRect();
-    return rect.left + rect.width * .5 >= reference.left + reference.width * .5;
-  };
-  const key = (node) => {
-    for (let current = node, depth = 0; current && depth < 7; current = current.parentElement, depth += 1) {
-      for (const name of ['data-message-id', 'data-msg-id', 'data-msgid', 'data-client-message-id', 'data-server-message-id']) {
-        const value = String(current.getAttribute(name) || '').trim();
-        if (value && !['0', 'null', 'undefined'].includes(value)) return name + ':' + value;
-      }
-    }
-    const imgs = Array.from(node.querySelectorAll('img')).map((img) => img.src || img.alt || img.title || '').filter(Boolean).join('|');
-    const text = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
-    const rect = node.getBoundingClientRect();
-    return [node.tagName, node.className || '', imgs, text, Math.round(rect.top / 4)].join(':');
-  };
-  const result = []; const seen = new Set();
-  for (const node of Array.from(root.querySelectorAll(selector))) {
-    if (!node || node.closest(editors) || !outgoing(node)) continue;
-    const value = key(node);
-    if (seen.has(value)) continue;
-    seen.add(value);
-    result.push({key: value});
+  const evidence = (""" + ROW_EVIDENCE + r""");
+  const ids = '[data-server-message-id],[data-message-id],[data-msg-id],[data-msgid]';
+  const bubbles = '[data-client-message-id],[data-direction],[data-is-self],[class*="bubble" i],[class*="message" i],li[role="listitem"]';
+  const media = '[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i],img,video,canvas';
+  const skip = '[contenteditable="true"],textarea,[class*="chat-input-"],[class*="messageEditor"],[class*="emojiPanel" i],[class*="stickerPanel" i],[class*="avatar" i],[role="dialog"]';
+  const seen = new Set(), result = [];
+  for (const item of root.querySelectorAll(media)) {
+    const node = item.closest(ids) || item.closest(bubbles);
+    if (!node || !root.contains(node) || seen.has(node) || item.closest(skip) || !node.getClientRects().length) continue;
+    const row = evidence(node, root);
+    if (!row) continue;
+    const {id, client, failed, pending} = row;
+    const sticker = item.closest('[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i]') ||
+                    /续火花/.test(item.alt || item.title || '');
+    if (!id && !client && !sticker) continue;
+    const key = id ? 'id:'+id : client ? 'local:'+client : 'media:'+(item.alt || item.title || item.tagName);
+    seen.add(node);
+    result.push({key, id: id || null, client, failed, pending});
   }
   return result;
-}
-"""
-
-_WAIT_SCRIPT = r"""
-({ baseline }) => {
-  const root = document.querySelector('#sub-app') || document.body;
-  if (!root) return false;
-  const selector = '[data-message-id], [data-msg-id], [data-msgid], [data-client-message-id], [data-server-message-id], [data-e2e*="msg"], [class*="message"], [class*="Message"], [class*="bubble"], [class*="Bubble"], li[role="listitem"]';
-  const editors = '[contenteditable="true"], textarea, [class*="chat-input-"], [class*="messageEditor"]';
+}"""
+_SNAPSHOT_SCRIPT = _STICKER_ROWS
+_WAIT_SCRIPT = r"""({baseline, includePending=false}) => {
   if (!Array.isArray(baseline)) return false;
-  const before = new Set(baseline.map((entry) => entry && entry.key).filter(Boolean));
-  const marker = (node) => {
-    const values = [];
-    for (let current = node, depth = 0; current && current !== root && depth < 8; current = current.parentElement, depth += 1) {
-      values.push(current.className || '', current.getAttribute('data-testid') || '', current.getAttribute('data-direction') || '', current.getAttribute('data-owner') || '', current.getAttribute('data-is-self') || '', current.getAttribute('data-self') || '');
+  const before = new Map();
+  const clients = new Set(baseline.map(row => row.client).filter(Boolean));
+  for (const entry of baseline) before.set(entry.key, (before.get(entry.key)||0)+1);
+  const added = [];
+  let anchorSeen = !baseline.length;
+  for (const entry of (""" + _STICKER_ROWS + r""")()) {
+    const count = before.get(entry.key) || 0;
+    if (count || clients.has(entry.client)) {
+      if (count) before.set(entry.key, count-1);
+      anchorSeen = true;
+      // History loaded above an existing row is not a new send.
+      added.length = 0;
+      continue;
     }
-    return values.join(' ').toLowerCase();
-  };
-  const outgoing = (node) => {
-    const value = marker(node);
-    if (/(^|[\s_-])(incoming|received|other|left)([\s_-]|$)/.test(value)) return false;
-    if (/(^|[\s_-])(outgoing|sent|mine|self|right)([\s_-]|$)/.test(value) || /(is-self|from-me|message-right)/.test(value)) return true;
-    const rect = node.getBoundingClientRect();
-    if (!rect.width || !rect.height) return false;
-    const editor = root.querySelector(editors); const reference = editor && editor.getBoundingClientRect().width ? editor.getBoundingClientRect() : root.getBoundingClientRect();
-    return rect.left + rect.width * .5 >= reference.left + reference.width * .5;
-  };
-  const key = (node) => {
-    for (let current = node, depth = 0; current && depth < 7; current = current.parentElement, depth += 1) {
-      for (const name of ['data-message-id', 'data-msg-id', 'data-msgid', 'data-client-message-id', 'data-server-message-id']) {
-        const value = String(current.getAttribute(name) || '').trim();
-        if (value && !['0', 'null', 'undefined'].includes(value)) return name + ':' + value;
-      }
-    }
-    const imgs = Array.from(node.querySelectorAll('img')).map((img) => img.src || img.alt || img.title || '').filter(Boolean).join('|');
-    const text = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim(); const rect = node.getBoundingClientRect();
-    return [node.tagName, node.className || '', imgs, text, Math.round(rect.top / 4)].join(':');
-  };
-  for (const node of Array.from(root.querySelectorAll(selector))) {
-    if (!node || node.closest(editors) || !outgoing(node)) continue;
-    const current = key(node);
-    if (!before.has(current)) return {source: 'dom', reason: 'new_outgoing_sticker', messageId: current};
+    if (anchorSeen && !entry.failed) added.push(entry);
   }
-  return false;
-}
-"""
+  if (added.length !== 1) return false;
+  const entry = added[0];
+  if (entry.pending && !(includePending && entry.id)) return false;
+  return {source:'dom', reason:'new_outgoing_sticker', messageId:entry.id, pending:entry.pending};
+}"""
 
 
 async def _first_visible(page, selectors):
@@ -244,8 +195,10 @@ async def _editor_has_payload(page) -> bool:
 
 
 async def _confirm(page, baseline, timeout: int):
+    if not isinstance(baseline, list):
+        raise NativeStickerSubmissionError("发送前消息列表未能读取，暂时无法核实结果")
     try:
-        handle = await page.wait_for_function(_WAIT_SCRIPT, arg={"baseline": baseline}, timeout=timeout)
+        handle = await page.wait_for_function(_WAIT_SCRIPT, arg={"baseline": baseline}, polling=200, timeout=timeout)
         value = handle
         json_value = getattr(handle, 'json_value', None)
         if callable(json_value):
@@ -264,12 +217,6 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
     name = str(sticker_name or '').strip()
     if not name:
         raise NativeStickerPreparationError("原生表情名称不能为空")
-    try:
-        baseline = await page.evaluate(_SNAPSHOT_SCRIPT)
-    except Exception:
-        # A missing baseline must never be treated as an empty chat. Otherwise
-        # any pre-existing outgoing bubble could be mistaken for this send.
-        baseline = None
     button = await _first_visible(page, STICKER_BUTTON_SELECTORS)
     try:
         await button.click(force=True)
@@ -279,6 +226,12 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
     item = await _find_item(panel, name)
     if item is None:
         raise NativeStickerPreparationError(f"在抖音表情面板中找不到“{name}”")
+    # Take the baseline after the panel loads, just before selecting the item.
+    # Delayed history rows are then included in the original conversation.
+    try:
+        baseline = await page.evaluate(_SNAPSHOT_SCRIPT)
+    except Exception:
+        baseline = None
     try:
         await item.click(force=True)
     except Exception as error:
@@ -307,5 +260,21 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
         await page.keyboard.press('Escape')
     except Exception:
         pass
-    evidence = await _confirm(page, baseline, timeout)
-    return NativeStickerSendResult(True, True, str(evidence.get('reason') or 'new_outgoing_sticker'), str(evidence.get('messageId') or '') or None)
+    try:
+        evidence = await _confirm(page, baseline, timeout)
+    except NativeStickerSubmissionError as error:
+        # A late DOM update can arrive between Playwright's timeout and cleanup.
+        # Preserve a unique pending ID for a read-only check, never retry the click.
+        try:
+            evidence = await asyncio.wait_for(
+                page.evaluate(_WAIT_SCRIPT, {"baseline": baseline, "includePending": True}),
+                timeout=1,
+            )
+        except Exception:
+            raise error
+        if not isinstance(evidence, dict) or evidence.get("source") != "dom" or not evidence.get("messageId"):
+            raise error
+    return NativeStickerSendResult(
+        True, not evidence.get("pending"), str(evidence.get("reason") or "new_outgoing_sticker"),
+        str(evidence.get("messageId") or "") or None,
+    )

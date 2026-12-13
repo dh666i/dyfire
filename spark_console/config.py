@@ -73,8 +73,11 @@ class Settings:
     redis_socket_timeout_seconds: float = 1.0
     redis_connect_timeout_seconds: float = 1.0
     redis_max_connections: int = 20
+    worker_concurrency: int = 1
 
     def __post_init__(self) -> None:
+        if not 1 <= self.worker_concurrency <= 4:
+            raise ValueError("SPARK_WORKER_CONCURRENCY must be 1–4")
         if not 1<=self.auth_browser_slots<=4:raise ValueError('auth browser slots must be 1–4')
         if self.public_origin is not None:
             try:
@@ -147,6 +150,7 @@ class Settings:
             web_bind=environ.get("SPARK_WEB_BIND", "127.0.0.1"),
             web_port=int(environ.get("SPARK_WEB_PORT", "8899")),
             worker_poll_seconds=int(environ.get("SPARK_WORKER_POLL_SECONDS", "10")),
+            worker_concurrency=int(environ.get("SPARK_WORKER_CONCURRENCY", "1")),
             worker_shard=int(environ.get("SPARK_WORKER_SHARD", "0")),
             worker_shards=int(environ.get("SPARK_WORKER_SHARDS", "1")),
             auth_poll_seconds=int(environ.get("SPARK_AUTH_POLL_SECONDS", "1")),

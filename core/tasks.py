@@ -13,6 +13,7 @@ from utils.logger import setup_logger
 from utils.config import get_config, get_userData
 from core.msg_builder import build_message, build_message_with_openai
 from core.browser import get_browser
+from core.message_rows import ROW_EVIDENCE
 
 
 complates = {}
@@ -42,20 +43,7 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
   const previous = registry.get(token);
   if (previous && previous.observer) previous.observer.disconnect();
 
-  const stableId = (element) => {
-    let current = element;
-    for (let depth = 0; current && depth < 7; depth += 1, current = current.parentElement) {
-      for (const attribute of Array.from(current.attributes || [])) {
-        const name = String(attribute.name || "").toLowerCase();
-        if (!/(message|msg).*(id)|id.*(message|msg)/.test(name)) continue;
-        const value = String(attribute.value || "").trim();
-        if (value && value !== "0" && value !== "undefined" && value !== "null") {
-          return name + ":" + value;
-        }
-      }
-    }
-    return "";
-  };
+  const evidence = (""" + ROW_EVIDENCE + r""");
 
   const matchesText = (element) => {
     const value = normalize(element.innerText || element.textContent || "");
@@ -83,30 +71,6 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
     return element;
   };
 
-  const outgoingHint = (container, textElement) => {
-    let current = container;
-    for (let depth = 0; current && current !== root && depth < 7; depth += 1) {
-      const marker = [
-        current.className || "",
-        current.getAttribute("data-testid") || "",
-        current.getAttribute("data-direction") || "",
-        current.getAttribute("data-owner") || "",
-        current.getAttribute("data-is-self") || "",
-        current.getAttribute("data-self") || ""
-      ].join(" ").toLowerCase();
-      if (/(^|[\s_-])(incoming|received|other|left)([\s_-]|$)/.test(marker)) return false;
-      if (/(^|[\s_-])(outgoing|sent|mine|self|right)([\s_-]|$)/.test(marker) || /(?:is-self|from-me|message-right)/.test(marker)) return true;
-      current = current.parentElement;
-    }
-    const rectangle = textElement.getBoundingClientRect();
-    if (!rectangle.width || !rectangle.height) return false;
-    const editor = root.querySelector(editorSelector);
-    const reference = editor && editor.getBoundingClientRect().width
-      ? editor.getBoundingClientRect()
-      : root.getBoundingClientRect();
-    return rectangle.left + rectangle.width * 0.5 >= reference.left + reference.width * 0.5;
-  };
-
   const fingerprint = (container, textElement, id) => {
     if (id) return "id:" + id;
     const parts = [];
@@ -131,21 +95,23 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
     .filter((element) => !Array.from(element.children).some((child) => matchesText(child)))
     .map((textElement) => {
       const container = messageContainer(textElement);
-      const id = stableId(container);
+      const row = evidence(container, root, textElement);
+      const id = row?.id || "";
       return {
         container,
         textElement,
         id,
         fingerprint: fingerprint(container, textElement, id),
-        outgoing: outgoingHint(container, textElement)
+        row
       };
     })
-    .filter((candidate) => candidate.outgoing);
+    .filter((candidate) => candidate.row);
 
   const state = {
     observer: null,
     baselineNodes: new WeakSet(),
     baselineIds: new Set(),
+    baselineClients: new Set(),
     baselineFingerprints: new Set(),
     addedRoots: [],
     // Virtualized chat lists can recycle an existing message row instead of
@@ -153,7 +119,6 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
     // separately so a reused row can still be correlated without treating a
     // status-icon class change as a new message.
     touchedNodes: [],
-    attributeTargets: [],
     result: null,
     scan: null
   };
@@ -161,6 +126,7 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
   for (const candidate of candidates()) {
     state.baselineNodes.add(candidate.container);
     if (candidate.id) state.baselineIds.add(candidate.id);
+    if (candidate.row.client) state.baselineClients.add(candidate.row.client);
     state.baselineFingerprints.add(candidate.fingerprint);
   }
 
@@ -176,11 +142,7 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
     // childList replacement it is commonly the text element's parent.
     return candidate.textElement.contains(touched) ||
       candidate.container.contains(touched) && touched.nodeType === Node.TEXT_NODE;
-  }) || state.attributeTargets.some(({ node }) =>
-    node === candidate.textElement ||
-    node === candidate.container ||
-    candidate.textElement.contains(node)
-  );
+  });
 
   const nodeHasWantedText = (node) => {
     if (!(node instanceof Node)) return false;
@@ -200,7 +162,9 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
   state.scan = () => {
     if (state.result) return state.result;
     for (const candidate of candidates()) {
-      if (candidate.id && !state.baselineIds.has(candidate.id)) {
+      if (candidate.row.failed || candidate.row.pending || state.baselineIds.has(candidate.id)
+          || state.baselineClients.has(candidate.row.client)) continue;
+      if (candidate.id) {
         state.result = { source: "dom", reason: "new_message_id", messageId: candidate.id };
         break;
       }
@@ -248,19 +212,12 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
         if (nodeHasWantedText(mutation.target) || nodeHasWantedText(parent)) {
           state.touchedNodes.push(mutation.target);
         }
-      } else if (mutation.type === "attributes") {
-        // Only the candidate row/text element itself is considered below.
-        // This lets a recycled row become outgoing after a data/class update
-        // without allowing an unrelated status icon mutation to confirm it.
-        state.attributeTargets.push({
-          node: mutation.target,
-          name: mutation.attributeName || "",
-        });
       }
     }
     if (state.addedRoots.length > 256) state.addedRoots.splice(0, state.addedRoots.length - 256);
     if (state.touchedNodes.length > 256) state.touchedNodes.splice(0, state.touchedNodes.length - 256);
-    if (state.attributeTargets.length > 256) state.attributeTargets.splice(0, state.attributeTargets.length - 256);
+    // Attribute changes may clear a pending state. They never constitute
+    // proof that a pre-existing message body changed.
     state.scan();
   });
   state.observer.observe(root, {
@@ -271,7 +228,7 @@ _INSTALL_MESSAGE_CONFIRMATION_OBSERVER_SCRIPT = r"""
     attributeFilter: [
       "class", "data-message-id", "data-msg-id", "data-msgid",
       "data-client-message-id", "data-server-message-id", "data-direction",
-      "data-owner", "data-is-self", "data-self"
+      "data-owner", "data-is-self", "data-self", "data-status", "data-send-status", "data-message-status"
     ]
   });
   registry.set(token, state);

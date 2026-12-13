@@ -37,7 +37,10 @@ class DesignSystemTests(TestCase):
                 response = self.client.get(route)
                 self.assertEqual(response.status_code, 200, response.text[:200])
                 self.assertIn('<div id="app"></div>', response.text)
-        with TemporaryDirectory() as directory, patch.dict(os.environ, DYFIRE_UPDATE_DIR=directory):
+        # Restoring the full process environment drops empty variables on Windows.
+        with TemporaryDirectory() as directory, patch.object(
+            os, "environ", {**os.environ, "DYFIRE_UPDATE_DIR": directory}
+        ):
             response = self.client.get('/admin/diagnostics')
             self.assertEqual(200, response.status_code)
             self.assertIn('items', response.json())

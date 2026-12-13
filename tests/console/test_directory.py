@@ -506,6 +506,39 @@ class DirectoryTests(unittest.TestCase):
             self.assertEqual('failed', db.get(ContactDirectoryJob, job['id']).status)
             self.assertIsNone(db.get(DouyinAccountProfile, self.account))
 
+    def test_due_send_does_not_block_another_accounts_directory(self):
+        now = utc_now()
+        with session_scope(self.engine) as db:
+            other = AccountService(db, self.cipher, AuditService(db)).create(
+                self.owner, '另一个账号', b'[{"name":"sid","value":"fixture"}]')
+            db.add(SparkTask(owner_user_id=self.owner, douyin_account_id=self.account, target_name="friend",
+                             send_time="09:30", message_template="fixture", next_run_at=now+timedelta(seconds=60)))
+            jobs = [ContactDirectoryJob(account_id=key, owner_user_id=self.owner, created_at=now+timedelta(seconds=i))
+                    for i,key in enumerate((self.account, other.id))]
+            db.add_all(jobs)
+            db.flush()
+            ids = [job.id for job in jobs]
+        reader = AsyncMock(return_value={"items":[]})
+        self.assertTrue(asyncio.run(process_directory_job(self.engine, self.cipher, reader)))
+        reader.assert_awaited_once()
+        with session_scope(self.engine) as db:
+            self.assertEqual(["queued","succeeded"], [db.get(ContactDirectoryJob, key).status for key in ids])
+
+    def test_unchanged_contact_batch_does_not_rewrite_avatars_or_duplicate_names(self):
+        from spark_console.models import DouyinContactAvatar
+        rows = [{"name":"同名","sec_uid":uid,"avatar_url":"https://p3.douyinpic.com/a.jpg"} for uid in ("a","b","a")]
+        with session_scope(self.engine) as db:
+            save_contacts(db, self.account, rows)
+        with session_scope(self.engine) as db:
+            stamp = db.get(DouyinContactAvatar, (self.account, "a")).updated_at
+            save_contacts(db, self.account, rows)
+            db.flush()
+            self.assertEqual(stamp, db.get(DouyinContactAvatar, (self.account,"a")).updated_at)
+            self.assertEqual(1, db.scalar(select(func.count()).select_from(DouyinConversation)
+                                          .where(DouyinConversation.account_id==self.account)))
+            self.assertEqual(2, db.scalar(select(func.count()).select_from(DouyinContactIdentity)
+                                          .where(DouyinContactIdentity.account_id==self.account)))
+
     def test_timeout_and_corrupt_credential_fail_cleanly(self):
         job = self.post().json()
         asyncio.run(process_directory_job(self.engine, self.cipher, AsyncMock(side_effect=TimeoutError())))
@@ -559,6 +592,23 @@ class DirectoryTests(unittest.TestCase):
             self.assertNotIn(task.id, task_avatar_map(db, [task]), 'ambiguous legacy avatar must not guess')
             db.add(SparkTaskTargetIdentity(task_id=task.id, sec_uid='b')); db.flush()
             self.assertEqual('https://p3.douyinpic.com/b.jpg', task_avatar_map(db, [task])[task.id])
+
+    def test_avatar_batch_keeps_friends_beyond_first_300_and_skips_unchanged(self):
+        from spark_console.models import DouyinContactAvatar
+        avatars = {f"uid-{i}": f"https://p3.douyinpic.com/{i}.jpg" for i in range(321)}
+        with session_scope(self.engine) as db:
+            db.add_all(DouyinContactIdentity(account_id=self.account, sec_uid=uid, nickname=uid)
+                       for uid in avatars)
+            db.flush()
+            service = AccountService(db, self.cipher, AuditService(db))
+            self.assertEqual(321, service.sync_contact_avatars(self.account, avatars))
+            db.flush()
+            last = db.get(DouyinContactAvatar, (self.account, "uid-320"))
+            self.assertEqual(avatars["uid-320"], last.avatar_url)
+            stamp = last.updated_at
+            service.sync_contact_avatars(self.account, avatars)
+            self.assertEqual(stamp, last.updated_at)
+            self.assertFalse(db.dirty)
 
 
 class DirectoryBrowserTests(unittest.IsolatedAsyncioTestCase):

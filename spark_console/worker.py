@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from spark_console.config import Settings
+from spark_console.browser_capacity import BrowserBudget
 from spark_console.crypto import CookieCipher
 from spark_console.db import create_engine_for, create_schema, session_scope
 from spark_console.executor import DouyinExecutor, ExecutionResult, ExecutionStage
@@ -35,6 +36,7 @@ from spark_console.services.accounts import AccountService
 from spark_console.services.audits import AuditService
 from spark_console.services.subscriptions import SubscriptionService
 from spark_console.run_events import record as record_event
+from spark_console.receipts import platform_message_id
 from spark_console.task_targets import task_target_key
 
 
@@ -87,8 +89,9 @@ class Worker:
         self._account_last_started: dict[str, datetime] = {}
         self.account_task_gap_seconds = max(0, int(os.environ.get("SPARK_ACCOUNT_TASK_GAP_SECONDS", "8")))
 
-    async def run_once(self, now: datetime | None = None):
-        close_idle = getattr(self.executor, 'close_idle_session', None)
+    async def run_once(self, now: datetime | None = None, *, executor=None):
+        executor = executor if executor is not None else self.executor
+        close_idle = getattr(executor, 'close_idle_session', None)
         if close_idle is not None:
             await close_idle()
         current_time = now or self._clock()
@@ -350,23 +353,24 @@ class Worker:
                 credential_version=credential_version,
                 target_sec_uid=target_sec_uid,
             )
-            if self._supports_message_kind():
+            if self._supports(executor, "message_kind"):
                 kwargs["message_kind"] = message_kind
-            if self._supports_session_key():
+            if self._supports(executor, "session_key"):
                 kwargs["session_key"] = account_id
-            if self._supports_submission_callback():
+            if self._supports(executor, "on_submitted"):
                 kwargs["on_submitted"] = lambda: self._mark_submitted(
                     run_id,
                     self._event_time(current_time, now is not None),
                 )
-            if isinstance(self.executor, DouyinExecutor):
-                kwargs['on_receipt']=lambda value:self._record_receipt(run_id,value)
+            if isinstance(executor, DouyinExecutor):
+                kwargs["on_receipt"] = lambda value: self._record_receipt(
+                    run_id, value, account_id=account_id, target_uid=target_sec_uid)
                 kwargs["on_authenticated"] = lambda uid: self._record_authenticated_identity(
                     run_id, account_id, credential_snapshot, uid,
                     self._event_time(current_time, now is not None),
                 )
             execution = asyncio.create_task(
-                self.executor.execute(
+                executor.execute(
                     cookies, target_name, message_template, **kwargs
                 )
             )
@@ -460,10 +464,18 @@ class Worker:
             WorkerLock.lease_until > now,
         )
 
-    def _renew_leases_in_session(self, db, run_id: str, now: datetime) -> bool:
-        from spark_console.models import AccountOperation
-        db.execute(update(AccountOperation).where(AccountOperation.token == run_id, AccountOperation.kind == 'send')
-            .values(expires_at=now + RUN_LEASE))
+    def _renew_leases_in_session(self, db, run_id: str, now: datetime, *, require_operation=False) -> bool:
+        # Credential failures may finish before obtaining an account lease.
+        # During execution a late heartbeat must not revive a lost lease.
+        operation = db.execute(
+            update(AccountOperation)
+            .where(AccountOperation.token == run_id, AccountOperation.kind == 'send',
+                   AccountOperation.expires_at > now, self._has_valid_worker_lock(now))
+            .values(expires_at=now + RUN_LEASE)
+            .execution_options(synchronize_session=False)
+        )
+        if require_operation and operation.rowcount != 1:
+            return False
         run = db.execute(
             update(TaskRun)
             .where(
@@ -495,7 +507,7 @@ class Worker:
     def _renew_leases(self, run_id: str, now: datetime) -> bool:
         try:
             with session_scope(self.engine) as db:
-                return self._renew_leases_in_session(db, run_id, now)
+                return self._renew_leases_in_session(db, run_id, now, require_operation=True)
         except _LeaseOwnershipLost:
             return False
 
@@ -523,51 +535,34 @@ class Worker:
                         execution.cancel()
                     return
 
-    def _supports_submission_callback(self) -> bool:
+    @staticmethod
+    def _supports(executor, keyword):
         try:
-            parameters = inspect.signature(self.executor.execute).parameters.values()
+            parameters = inspect.signature(executor.execute).parameters.values()
         except (TypeError, ValueError):
             return False
-        return any(
-            parameter.name == "on_submitted"
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
+        return any(p.name == keyword or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
 
-    def _supports_message_kind(self) -> bool:
-        try:
-            parameters = inspect.signature(self.executor.execute).parameters.values()
-        except (TypeError, ValueError):
-            return False
-        return any(
-            parameter.name == "message_kind"
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
-
-    def _supports_session_key(self) -> bool:
-        try:
-            parameters = inspect.signature(self.executor.execute).parameters.values()
-        except (TypeError, ValueError):
-            return False
-        return any(
-            parameter.name == "session_key"
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
-
-    def _record_receipt(self,run_id,value):
-        import re,json
-        identifier=value.get('message_id')
-        if not isinstance(identifier,str) or not re.fullmatch(r'[A-Za-z0-9:_-]{1,160}',identifier):return
+    def _record_receipt(self, run_id, value, *, account_id, target_uid):
+        import json
+        identifier = platform_message_id(value.get('message_id'))
+        if not identifier:
+            return
         with session_scope(self.engine) as db:
-            run=db.get(TaskRun,run_id)
-            if run is None or run.worker_id!=self.worker_id or run.status!='running' or run.submitted_at is None:return
-            if not self._renew_leases_in_session(db,run_id,self._clock()):return
-            run.receipt_json=json.dumps({'schema':1,'run_id':run.id,'task_id':run.task_id,
-                'message_id':identifier,'source':str(value.get('source',''))[:32],
-                'confirmed_at':self._clock().isoformat()},separators=(',',':'))
-            record_event(run,'receipt','confirming','已取得可关联的平台消息回执')
+            run = db.get(TaskRun, run_id)
+            if (run is None or run.worker_id != self.worker_id
+                    or run.status != 'running' or run.submitted_at is None):
+                return
+            if not self._renew_leases_in_session(db, run_id, self._clock(), require_operation=True):
+                return
+            confirmed = value.get('confirmed', True)
+            receipt = {'schema': 2, 'run_id': run.id, 'task_id': run.task_id,
+                       'message_id': identifier, 'source': str(value.get('source', ''))[:32],
+                       'confirmed_at' if confirmed else 'observed_at': self._clock().isoformat()}
+            receipt.update(account_id=account_id, target_uid=target_uid)
+            run.receipt_json = json.dumps(receipt, separators=(',', ':'))
+            record_event(run, 'receipt', 'confirming',
+                         '已取得可关联的平台消息回执' if confirmed else '已记录消息编号，等待核实发送结果')
 
     def _record_authenticated_identity(self, run_id, account_id, expected, uid, now):
         with session_scope(self.engine) as db:
@@ -664,7 +659,9 @@ class Worker:
                     record(run, 'diagnostic', result.stage, encode(result.diagnostics), now=finished_at)
                 account_service = AccountService(db, self.cipher, AuditService(db))
                 avatars = getattr(result, "contact_avatars", {})
-                if result.success and avatars and account_id and credential_snapshot:
+                contacts = getattr(result, "contacts", ())
+                streaks = getattr(result, "streaks", ())
+                if result.success and (avatars or contacts or streaks) and account_id and credential_snapshot:
                     current_account = db.get(DouyinAccount, account_id)
                     if (
                         current_account is not None
@@ -674,9 +671,13 @@ class Worker:
                     ):
                         try:
                             with db.begin_nested():
-                                account_service.sync_contact_avatars(account_id, avatars)
+                                if avatars:
+                                    account_service.sync_contact_avatars(account_id, avatars)
+                                if (contacts or streaks) and result.stage == ExecutionStage.COMPLETE:
+                                    from spark_console.services.directory import refresh_known_contacts
+                                    refresh_known_contacts(db, account_id, contacts, streaks)
                         except Exception:
-                            logger.warning("contact avatars were not persisted")
+                            logger.warning("optional directory refresh was not persisted")
                 refreshed_state = getattr(result, "refreshed_storage_state", None)
                 if (
                     result.success
@@ -850,27 +851,63 @@ async def run_loop() -> None:
             loop.add_signal_handler(signum, stopping.set)
         except NotImplementedError:
             pass
+    await dispatch_sends(worker, stopping)
+
+
+async def dispatch_sends(worker, stopping, *, budget=None, executor_factory=DouyinExecutor):
+    """One shard owner, one executor per slot, one DB operation lease per account."""
+    maximum = worker.settings.worker_concurrency
+    budget = budget or BrowserBudget(maximum, sending=True)
+    slots = [worker.executor] + [executor_factory() for _ in range(maximum - 1)]
+    active = {}
+    shutdown = asyncio.create_task(stopping.wait())
+    next_poll = 0.0
+    previous_limit = None
+    loop = asyncio.get_running_loop()
     try:
         while not stopping.is_set():
-            try:
-                processed = await worker.run_once()
-            except Exception as error:
-                logger.error(
-                    "worker iteration failed exception=%s", type(error).__name__
-                )
-                processed = None
-            if processed is not None:
-                continue
-            try:
-                await asyncio.wait_for(stopping.wait(), timeout=settings.worker_poll_seconds)
-            except TimeoutError:
-                continue
+            for index, job in list(active.items()):
+                if not job.done():
+                    continue
+                del active[index]
+                try:
+                    processed = job.result()
+                except asyncio.CancelledError:
+                    processed = None
+                except Exception as error:
+                    logger.error("worker iteration failed exception=%s", type(error).__name__)
+                    processed = None
+                if processed is not None:
+                    next_poll = 0.0
+                elif next_poll != 0.0:
+                    next_poll = loop.time() + worker.settings.worker_poll_seconds
+
+            limit = budget.limit()
+            if limit != previous_limit:
+                logger.info("worker browser limit=%d maximum=%d active=%d", limit, maximum, len(active))
+                previous_limit = limit
+            idle = [i for i in range(maximum) if i not in active]
+            keep = max(0, limit - len(active))
+            for index in idle[:keep]:
+                await slots[index].close_idle_session()
+            # An active send can occupy a high-numbered slot when the limit
+            # falls. Release spare browsers regardless of their slot number.
+            for index in idle[keep:]:
+                await slots[index].close_session()
+            now = loop.time()
+            if len(active) < limit and now >= next_poll and not stopping.is_set():
+                index = idle[0]
+                # Ramp up one at a time. run_once acquires the per-account lease
+                # before its first browser await, so a sibling cannot race it.
+                active[index] = asyncio.create_task(worker.run_once(executor=slots[index]))
+                next_poll = now + 1
+            wait = min(1.0, max(0.05, next_poll - loop.time())) if len(active) < limit else 1.0
+            await asyncio.wait([shutdown, *active.values()], timeout=wait, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        closer = getattr(worker.executor, "close_session", None)
-        if closer is not None:
-            result = closer()
-            if inspect.isawaitable(result):
-                await result
+        shutdown.cancel()
+        # SIGTERM stops admission while letting a dispatched send finish its receipt.
+        await asyncio.gather(shutdown, *active.values(), return_exceptions=True)
+        await asyncio.gather(*(executor.close_session() for executor in slots))
 
 
 if __name__ == "__main__":

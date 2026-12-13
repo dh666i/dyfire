@@ -25,6 +25,8 @@
 
 项目由 FastAPI 服务、React 前端和浏览器自动化服务组成。`spark-web` 提供 API 与前端；`spark-auth` 负责登录验证；`spark-worker` 执行任务；`spark-monitor` 汇总运行状态。服务共享受控的数据目录，线上更新使用经过验证的 GHCR 固定摘要镜像。
 
+浏览器空闲回收、发送并发配置、待核实记录和好友增量更新见[浏览器运行与回执](docs/browser-runtime.md)。
+
 构建和完整测试以 Python 3.12、Node.js 22 为基线：
 
 ```sh

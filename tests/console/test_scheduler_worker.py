@@ -1,6 +1,7 @@
 import asyncio
 import tempfile
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -684,6 +685,87 @@ class _ReauthThenCookieInvalidExecutor:
 
 
 class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parallel_slots_share_shard_owner_but_never_overlap_an_account(self):
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+            settings = self._settings(Path(directory))
+            engine = create_engine(settings.database_url)
+            cleanup.callback(engine.dispose)
+            create_schema(engine)
+            primary, tasks = self._seed_health_case(engine, now, task_count=2)
+            with Session(engine) as db:
+                db.get(SparkTask, tasks[1]).next_run_at = now - timedelta(seconds=4)
+                owner = db.get(DouyinAccount, primary).owner_user_id
+                other = AccountService(db, CookieCipher(b"w"*32), AuditService(db)).create_from_storage_state(
+                    owner, "other", _worker_storage_state("fixture-other"))
+                other.validation_state = "valid"
+                db.flush()
+                secondary = other.id
+                db.add(SparkTask(owner_user_id=owner, douyin_account_id=secondary, target_name="other",
+                                 send_time="10:30", message_template="fixture", next_run_at=now))
+                db.commit()
+            started = asyncio.Event()
+            release = asyncio.Event()
+            accounts = []
+
+            class Stub:
+                async def execute(self, *args, session_key, on_submitted, **kwargs):
+                    accounts.append(session_key)
+                    if len(accounts) == 1:
+                        started.set()
+                        await release.wait()
+                    on_submitted()
+                    return ExecutionResult(True, "complete")
+
+            worker = Worker(settings, engine, executor=Stub(), started_at=now, clock=lambda: now)
+            worker.account_task_gap_seconds = 0
+            first = asyncio.create_task(worker.run_once(now))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                second = await worker.run_once(now, executor=Stub())
+                self.assertEqual("success", second.status)
+                self.assertEqual([primary, secondary], accounts)
+                self.assertIsNone(await worker.run_once(now, executor=Stub()))
+            finally:
+                release.set()
+                await first
+            self.assertEqual("success", (await worker.run_once(now)).status)
+            self.assertEqual([primary, secondary, primary], accounts)
+            with Session(engine) as db:
+                self.assertEqual(["success"] * 3, list(db.scalars(select(TaskRun.status))))
+
+    async def test_send_refreshes_only_verified_friends_and_preserves_delivery_on_sync_error(self):
+        from spark_console.models import DouyinStreakSnapshot
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+            settings = self._settings(Path(directory))
+            engine = create_engine(settings.database_url)
+            cleanup.callback(engine.dispose)
+            create_schema(engine)
+            primary, tasks = self._seed_health_case(engine, now, task_count=2)
+            with Session(engine) as db:
+                db.add(DouyinContactIdentity(account_id=primary, sec_uid="friend", nickname="before"))
+                db.get(SparkTask, tasks[1]).next_run_at = now
+                db.commit()
+
+            class Stub:
+                async def execute(self, *args, **kwargs):
+                    return ExecutionResult(True, "complete",
+                        contacts=({"sec_uid":"friend","nickname":"after"},{"sec_uid":"unknown","nickname":"other"}),
+                        streaks=tuple({"sec_uid":uid,"days":171,"state":"active","source":"douyin_dom"}
+                                      for uid in ("friend","unknown")))
+
+            worker = Worker(settings, engine, executor=Stub(), started_at=now, clock=lambda: now)
+            worker.account_task_gap_seconds = 0
+            self.assertEqual("success", (await worker.run_once(now)).status)
+            with patch("spark_console.services.directory.refresh_known_contacts", side_effect=ValueError("fixture")):
+                self.assertEqual("success", (await worker.run_once(now)).status)
+            with Session(engine) as db:
+                self.assertEqual("after", db.get(DouyinContactIdentity, (primary, "friend")).nickname)
+                self.assertEqual(171, db.get(DouyinStreakSnapshot, (primary, "friend")).days)
+                self.assertIsNone(db.get(DouyinContactIdentity, (primary, "unknown")))
+                self.assertIsNone(db.get(DouyinStreakSnapshot, (primary, "unknown")))
+
     async def asyncSetUp(self):
         asyncio.get_running_loop().slow_callback_duration = 1.0
 
@@ -1025,11 +1107,13 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(executor.ready.wait(), timeout=2)
                     with Session(engine) as db:
                         operation = db.get(AccountOperation, account_id)
+                        run_id = operation.token
                         if replacement:
                             operation.token, operation.kind = 'new-login', 'login'
                         else:
                             operation.expires_at = now - timedelta(seconds=1)
                         db.commit()
+                    self.assertFalse(worker._renew_leases(run_id, now))
                     executor.release.set()
                     result = await asyncio.wait_for(in_flight, timeout=2)
                     self.assertFalse(executor.submitted)

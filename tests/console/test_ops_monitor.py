@@ -286,8 +286,8 @@ class OperationsMetricsTests(unittest.TestCase):
         (host / "loadavg").write_text("0.50 0.25 0.10 1/80 123\n")
         (host / "uptime").write_text("86401.99 90000\n")
         (host / "rootfs").touch()
-        with session_scope(self.engine) as db, patch.dict(
-            os.environ, {"SPARK_HOST_METRICS_DIR": str(host)}
+        with session_scope(self.engine) as db, patch.object(
+            os, "environ", {**os.environ, "SPARK_HOST_METRICS_DIR": str(host)}
         ), patch(
             "spark_console.ops_monitor._read_cpu_ticks", side_effect=[(1000, 400), (1100, 425)]
         ), patch("spark_console.ops_monitor._read_cgroup_cpu_sample") as cgroup:

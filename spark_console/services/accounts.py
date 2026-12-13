@@ -147,18 +147,26 @@ class AccountService:
     def sync_contact_avatars(self, account_id: str, avatars: dict) -> int:
         if not avatars:
             return 0
-        known = set(self.session.scalars(select(DouyinContactIdentity.sec_uid).where(
-            DouyinContactIdentity.account_id == account_id
-        )))
+        known = {}
+        keys = list(avatars)
+        for start in range(0, len(keys), 300):
+            known.update(self.session.execute(
+                select(DouyinContactIdentity.sec_uid, DouyinContactAvatar)
+                .outerjoin(DouyinContactAvatar,
+                           (DouyinContactAvatar.account_id == DouyinContactIdentity.account_id)
+                           & (DouyinContactAvatar.sec_uid == DouyinContactIdentity.sec_uid))
+                .where(DouyinContactIdentity.account_id == account_id,
+                       DouyinContactIdentity.sec_uid.in_(keys[start:start + 300]))
+            ).all())
         saved = 0
         for sec_uid, value in avatars.items():
             url = safe_avatar_url(value)
             if not url or sec_uid not in known:
                 continue
-            record = self.session.get(DouyinContactAvatar, (account_id, sec_uid))
+            record = known[sec_uid]
             if record is None:
                 self.session.add(DouyinContactAvatar(account_id=account_id, sec_uid=sec_uid, avatar_url=url))
-            else:
+            elif record.avatar_url != url:
                 record.avatar_url = url
                 record.updated_at = utc_now()
             saved += 1

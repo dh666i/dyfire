@@ -97,6 +97,60 @@ def test_no_receipt_never_turns_uncertainty_into_success(fixture):
     with session_scope(engine) as db:assert db.get(TaskRun,run_id).status=='submitted_unconfirmed'
 
 
+@pytest.mark.parametrize("change", ["none", "target", "account", "missing_target", "malformed", "during"])
+def test_pending_worker_receipt_can_only_reconcile_unchanged_target(fixture, tmp_path, change):
+    from spark_console.executor import DouyinExecutor, ExecutionResult, ExecutionStage
+    from spark_console.worker import Worker
+
+    engine, cipher, (_, account_id, task_id) = fixture
+    settings = Settings(tmp_path, str(engine.url), tmp_path / "cookie", tmp_path / "session")
+    settings.cookie_key_file.write_bytes(b"c" * 32)
+    now = utc_now()
+    with session_scope(engine) as db:
+        db.get(SparkTask, task_id).next_run_at = now
+    calls = []
+
+    class Sender(DouyinExecutor):
+        async def execute(self, *args, on_submitted, on_receipt, **kwargs):
+            on_submitted()
+            calls.append("submitted")
+            on_receipt({"source": "native_sticker", "message_id": "data-msg-id:77", "confirmed": False})
+            return ExecutionResult(True, ExecutionStage.SUBMITTED)
+
+    worker = Worker(settings, engine, executor=Sender(), clock=lambda: now)
+    run = asyncio.run(worker.run_once(now))
+    assert run.status == "submitted_unconfirmed"
+    with session_scope(engine) as db:
+        saved = db.get(TaskRun, run.id)
+        receipt = json.loads(saved.receipt_json)
+        assert receipt["account_id"] == account_id and receipt["target_uid"] == "stable-friend"
+        assert receipt["message_id"] == "77" and "observed_at" in receipt and "confirmed_at" not in receipt
+        if change == "target":
+            db.get(SparkTaskTargetIdentity, task_id).sec_uid = "different-friend"
+        if change == "account":
+            receipt["account_id"] = "different-account"
+        if change == "missing_target":
+            del receipt["target_uid"]
+        saved.receipt_json = json.dumps(receipt) if change != "malformed" else "{"
+        db.get(SparkTask, task_id).next_run_at = now + timedelta(days=1)
+    identifier = enqueue(fixture, run.id)
+
+    async def reader(*args, **kwargs):
+        calls.append(kwargs["message_id"])
+        if change == "during":
+            with session_scope(engine) as db:
+                db.get(SparkTaskTargetIdentity, task_id).sec_uid = "different-friend"
+        return {"delivery": "message_id_found", "checks": {"stable_target": True, "identity": True}}
+
+    assert asyncio.run(probes.process(engine, cipher, reader))
+    assert calls == ["submitted", "77" if change in ("none", "during") else None]
+    with session_scope(engine) as db:
+        assert db.get(TaskRun, run.id).status == ("success" if change == "none" else "submitted_unconfirmed")
+        assert db.get(TaskProbe, identifier).status == ("failed" if change == "during" else "succeeded")
+        assert len(list(db.scalars(select(TaskRun)))) == 1
+        assert db.get(AccountOperation, account_id) is None
+
+
 def test_successful_readonly_reconciliation_does_not_create_another_run(fixture):
     engine,cipher,(_,_,task_id)=fixture
     with session_scope(engine) as db:

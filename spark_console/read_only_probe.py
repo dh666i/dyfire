@@ -5,23 +5,21 @@ from core.session_health import wait_for_session,SessionUnavailable
 from core.account_profile import read_self_profile
 from core.stickers import STICKER_BUTTON_SELECTORS
 from spark_console.credentials import CredentialPayload
-from spark_console.browser_environment import credential_options,identity
+from spark_console.browser_environment import identity
+from spark_console.browser_pool import isolated_context
 from spark_console.version import VERSION
+from spark_console.receipts import message_present
 
 
 async def inspect_task(raw,version,target,uid,kind,*,message_id=None,expected_user_id=None):
-    from playwright.async_api import async_playwright
     result={'schema':1,'version':VERSION,'environment':identity(),'phases':[],'checks':{},'delivery':'unknown'}
     async def step(name,awaitable):
         start=time.monotonic()
         try:return await awaitable
         finally:result['phases'].append({'stage':name,'seconds':round(time.monotonic()-start,3)})
     payload=CredentialPayload.parse(bytes(raw),version)
-    async with async_playwright() as pw:
-        browser=await pw.chromium.launch(headless=True)
+    async with isolated_context(payload) as context:
         try:
-            context=await browser.new_context(**credential_options(payload))
-            if payload.cookies_to_add():await context.add_cookies(payload.cookies_to_add())
             page=await context.new_page()
             await step('navigation',page.goto(WEB_CHAT_URL,wait_until='domcontentloaded',timeout=45000))
             evidence=await step('authentication',wait_for_session(page,context,timeout=45))
@@ -50,7 +48,7 @@ async def inspect_task(raw,version,target,uid,kind,*,message_id=None,expected_us
             if message_id and uid:
                 # No visible text/body is read or returned. Only compare the
                 # exact persisted platform message identity in the selected chat.
-                found=await page.evaluate('''id=>[...document.querySelectorAll('[data-message-id],[data-msg-id],[data-msgid],[data-server-message-id]')].some(n=>['data-message-id','data-msg-id','data-msgid','data-server-message-id'].some(k=>n.getAttribute(k)===id))''',message_id)
+                found=await message_present(page, message_id)
                 if found:result['delivery']='message_id_found'
             result['summary']='账号、目标会话和输入入口检查完成，未输入或发送消息'
             if kind=='douyin_sticker' and not result['checks']['sticker_entry']:
@@ -60,19 +58,14 @@ async def inspect_task(raw,version,target,uid,kind,*,message_id=None,expected_us
         except Exception as error:
             result.update(error_code=type(error).__name__[:48],summary='自检未完成；请结合账号状态和任务设置处理，未发送消息')
             return result
-        finally:await browser.close()
 
 
 async def inspect_account_tasks(raw, version, targets, *, expected_user_id=None):
     """Read-only account patrol; authenticate once and inspect a bounded task batch."""
-    from playwright.async_api import async_playwright
     result={'schema':1,'version':VERSION,'environment':identity(),'phases':[],'checks':{},'items':[],'delivery':'not_applicable'}
     payload=CredentialPayload.parse(bytes(raw),version)
-    async with async_playwright() as pw:
-        browser=await pw.chromium.launch(headless=True)
+    async with isolated_context(payload) as context:
         try:
-            context=await browser.new_context(**credential_options(payload))
-            if payload.cookies_to_add():await context.add_cookies(payload.cookies_to_add())
             page=await context.new_page()
             start=time.monotonic()
             await page.goto(WEB_CHAT_URL,wait_until='domcontentloaded',timeout=45000)
@@ -120,4 +113,3 @@ async def inspect_account_tasks(raw, version, targets, *, expected_user_id=None)
         except Exception:
             result.update(error_code='patrol_incomplete',summary='账号级巡查未能完成；检查结果不代表好友不存在，未发送消息')
             return result
-        finally:await browser.close()

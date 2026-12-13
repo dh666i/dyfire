@@ -110,12 +110,19 @@ def test_redemption_copy_uses_role_csrf_audit_and_keeps_redemption_working(confi
 def test_idle_close_releases_runtime_but_never_active_session():
     async def check():
         executor=DouyinExecutor()
-        context=MagicMock(close=AsyncMock());browser=MagicMock(close=AsyncMock());playwright=MagicMock(stop=AsyncMock())
-        executor._live={'used_at':0,'context':context,'browser':browser,'playwright':playwright}
+        context=MagicMock(close=AsyncMock());browser=MagicMock(close=AsyncMock());manager=MagicMock()
+        executor._slot.context=context
+        executor._slot.browser=browser
+        executor._slot.manager=manager
+        executor._live={'used_at':0,'context':context,'browser':browser}
         executor._executing=True
         assert not await executor.close_idle_session(now=10000)
+        context.close.assert_not_awaited()
+        browser.close.assert_not_awaited()
+        manager.__aexit__.assert_not_awaited()
         executor._executing=False
         assert await executor.close_idle_session(now=10000)
         assert executor._live is None
-        context.close.assert_awaited_once();browser.close.assert_awaited_once();playwright.stop.assert_awaited_once()
+        context.close.assert_awaited_once();browser.close.assert_awaited_once()
+        manager.__aexit__.assert_awaited_once_with(None, None, None)
     asyncio.run(check())

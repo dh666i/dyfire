@@ -159,7 +159,7 @@ services:
     image: ${SPARK_BROWSER_IMAGE:-${SPARK_IMAGE_NAME:-douyin-spark-browser:local}}
     command: [python, -m, spark_console.worker]
     environment:
-      SPARK_WORKER_CONCURRENCY: "1"
+      SPARK_WORKER_CONCURRENCY: "${SPARK_WORKER_CONCURRENCY:-1}"
       SPARK_HEALTH_RETRY_WINDOW_MINUTES: "20"
     volumes:
       - ./data:/data

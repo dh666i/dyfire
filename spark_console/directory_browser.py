@@ -1,12 +1,12 @@
 """Read profile and conversation directory. Never enters or submits a message."""
-from spark_console.browser_environment import credential_options
 import asyncio
 from dataclasses import asdict
 
-from core.account_profile import normalize_platform_user_id, read_self_profile, ACCOUNT_INFO_URL
-from core.web_chat import UserInfoCollector, WEB_CHAT_URL, ensure_web_chat_authenticated
+from core.account_profile import normalize_platform_user_id, read_self_profile
+from core.web_chat import UserInfoCollector, WEB_CHAT_URL
+from spark_console.browser_pool import isolated_context
 from spark_console.credentials import CredentialPayload
-from core.session_health import require_session, wait_for_session, inspect_session, SessionUnavailable
+from core.session_health import wait_for_session, inspect_session, SessionUnavailable
 from core.streak_protocol import StreakCollector
 from core.streak_observation import STREAK_ROWS_SCRIPT, parse_streak_rows
 
@@ -175,94 +175,88 @@ def _merge_streak_observations(dom_observations, im_observations):
 
 
 async def read_directory(payload_bytes, version, limit, query, *, trusted_self_uid=None):
-    from playwright.async_api import async_playwright
     payload = CredentialPayload.parse(bytes(payload_bytes), version)
     collector = UserInfoCollector()
     streak_collector = StreakCollector()
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
-        try:
-            context = await browser.new_context(**credential_options(payload))
-            if payload.cookies_to_add():
-                await context.add_cookies(payload.cookies_to_add())
-            page = await context.new_page()
-            page.on("response", collector.capture)
-            page.on("request", streak_collector.capture_request)
-            page.on("response", streak_collector.capture)
-            await page.goto(WEB_CHAT_URL, wait_until="domcontentloaded", timeout=45000)
-            # A cold chat page may still be hydrating. Retry once only when
-            # evidence is inconclusive, never when login/verification is explicit.
+    async with isolated_context(payload) as context:
+        page = await context.new_page()
+        page.on("response", collector.capture)
+        page.on("request", streak_collector.capture_request)
+        page.on("response", streak_collector.capture)
+        await page.goto(WEB_CHAT_URL, wait_until="domcontentloaded", timeout=45000)
+        # A cold chat page may still be hydrating. Retry once only when
+        # evidence is inconclusive, never when login/verification is explicit.
+        evidence = await wait_for_session(page, context, timeout=45)
+        if evidence.state == 'temporary':
+            await page.reload(wait_until='domcontentloaded', timeout=20000)
             evidence = await wait_for_session(page, context, timeout=45)
-            if evidence.state == 'temporary':
-                await page.reload(wait_until='domcontentloaded', timeout=20000)
-                evidence = await wait_for_session(page, context, timeout=45)
-            if evidence.state != 'valid':
-                raise SessionUnavailable(evidence)
-            profile = await read_self_profile(context)
-            streak_samples = []
-            try:
-                rows = await collect_directory(page, limit, query, streak_samples)
-            except Exception:
-                failed = await inspect_session(page, context)
-                if failed.state in ('verification','logged_out'):
-                    raise SessionUnavailable(failed)
-                raise
-            # Search replaces the conversation list. Its absence is not logout.
-            final = await inspect_session(page, context)
-            if final.state in ('verification', 'logged_out'):
-                raise SessionUnavailable(final)
-            identities = await collector.drain()
-            profile_uid = normalize_platform_user_id(profile.get("platform_user_id"))
-            trusted_uid = normalize_platform_user_id(trusted_self_uid)
-            self_uid = trusted_uid or profile_uid
-            im_streaks = await streak_collector.finalize(self_uid)
-            conversation_to_sec_uid = _conversation_identity_map(
-                streak_samples, self_uid, streak_collector.uid_to_sec_uid,
-            )
-            dom_streaks = parse_streak_rows(
-                streak_samples,
-                uid_to_sec_uid=streak_collector.uid_to_sec_uid,
-                conversation_to_sec_uid=conversation_to_sec_uid,
-            )
-            streaks = _merge_streak_observations(dom_streaks, im_streaks)
-            streak_diagnostics = {
-                **streak_collector.diagnostics(),
-                "dom_signal_rows": len(streak_samples),
-                "dom_observations": len(dom_streaks),
-                "conversation_identity_links": len(conversation_to_sec_uid),
-                "im_observations": len(im_streaks),
-                "matched_observations": len(streaks),
-                "trusted_self_uid_available": trusted_uid is not None,
-                "profile_matches_trusted_identity": (
-                    profile_uid == trusted_uid if trusted_uid is not None and profile_uid is not None else None
-                ),
-            }
-            items = []
-            for row in rows:
-                candidates = [i for i in identities if (row.get("sec_uid") and i.sec_uid == row["sec_uid"])
-                              or (not row.get("sec_uid") and row["name"] in i.aliases)]
-                identity = candidates[0] if len(candidates) == 1 else None
-                value = asdict(identity) if identity else dict(row)
-                # The visible search label can be the user's remark even when
-                # the identity endpoint contains only the original nickname.
-                value["name"] = row["name"]
-                if row.get('remark_name'):
-                    value['remark_name'] = row['remark_name']
-                if not value.get('avatar_url'):
-                    value['avatar_url'] = row.get('avatar_url')
-                if query and query.casefold() not in " ".join(str(v or "") for v in (row.get('name'), row.get('remark_name'), value.get("name"), value.get("nickname"), value.get("remark_name"), value.get("unique_id"))).casefold():
-                    continue
-                items.append(value)
-            if query and not items:
-                structure = await page.evaluate(r'''(query) => {
-          const visible=n=>!!n.getClientRects().length;
-          const matches=[...document.querySelectorAll('body *')].filter(n=>visible(n)&&n.children.length===0&&n.textContent.trim()===query).slice(0,4);
-          return {inputs:[...document.querySelectorAll('input')].filter(visible).map(n=>({placeholder:n.placeholder,searchValue:n.value===query,cls:n.className})),matches:matches.map(n=>{const chain=[];for(let i=0;n&&i<4;i++,n=n.parentElement)chain.push({tag:n.tagName,cls:n.className,images:n.querySelectorAll('img').length,links:n.querySelectorAll('a').length});return chain;})};
-                }''', query)
-                import json
-                raise ValueError('当前抖音页面搜索结果未识别；结构诊断：'+json.dumps(structure,ensure_ascii=False))
-            return {"items": items, "profile": profile, "streaks": streaks,
-                    "streak_diagnostics": streak_diagnostics,
-                    "has_more": len(rows) >= limit and limit < 100}
-        finally:
-            await browser.close()
+        if evidence.state != 'valid':
+            raise SessionUnavailable(evidence)
+        profile = await read_self_profile(context)
+        profile_uid = normalize_platform_user_id(profile.get("platform_user_id"))
+        trusted_uid = normalize_platform_user_id(trusted_self_uid)
+        if trusted_uid and profile_uid != trusted_uid:
+            raise ValueError("抖音账号身份暂未核对一致，本次未更新好友和火花信息")
+        streak_samples = []
+        try:
+            rows = await collect_directory(page, limit, query, streak_samples)
+        except Exception:
+            failed = await inspect_session(page, context)
+            if failed.state in ('verification','logged_out'):
+                raise SessionUnavailable(failed)
+            raise
+        # Search replaces the conversation list. Its absence is not logout.
+        final = await inspect_session(page, context)
+        if final.state in ('verification', 'logged_out'):
+            raise SessionUnavailable(final)
+        identities = await collector.drain()
+        self_uid = trusted_uid or profile_uid
+        im_streaks = await streak_collector.finalize(self_uid)
+        conversation_to_sec_uid = _conversation_identity_map(
+            streak_samples, self_uid, streak_collector.uid_to_sec_uid,
+        )
+        dom_streaks = parse_streak_rows(
+            streak_samples,
+            uid_to_sec_uid=streak_collector.uid_to_sec_uid,
+            conversation_to_sec_uid=conversation_to_sec_uid,
+        )
+        streaks = _merge_streak_observations(dom_streaks, im_streaks)
+        streak_diagnostics = {
+            **streak_collector.diagnostics(),
+            "dom_signal_rows": len(streak_samples),
+            "dom_observations": len(dom_streaks),
+            "conversation_identity_links": len(conversation_to_sec_uid),
+            "im_observations": len(im_streaks),
+            "matched_observations": len(streaks),
+            "trusted_self_uid_available": trusted_uid is not None,
+            "profile_matches_trusted_identity": (
+                profile_uid == trusted_uid if trusted_uid is not None and profile_uid is not None else None
+            ),
+        }
+        items = []
+        for row in rows:
+            candidates = [i for i in identities if (row.get("sec_uid") and i.sec_uid == row["sec_uid"])
+                          or (not row.get("sec_uid") and row["name"] in i.aliases)]
+            identity = candidates[0] if len(candidates) == 1 else None
+            value = asdict(identity) if identity else dict(row)
+            # The visible search label can be the user's remark even when
+            # the identity endpoint contains only the original nickname.
+            value["name"] = row["name"]
+            if row.get('remark_name'):
+                value['remark_name'] = row['remark_name']
+            if not value.get('avatar_url'):
+                value['avatar_url'] = row.get('avatar_url')
+            if query and query.casefold() not in " ".join(str(v or "") for v in (row.get('name'), row.get('remark_name'), value.get("name"), value.get("nickname"), value.get("remark_name"), value.get("unique_id"))).casefold():
+                continue
+            items.append(value)
+        if query and not items:
+            structure = await page.evaluate(r'''(query) => {
+      const visible=n=>!!n.getClientRects().length;
+      const matches=[...document.querySelectorAll('body *')].filter(n=>visible(n)&&n.children.length===0&&n.textContent.trim()===query).slice(0,4);
+      return {inputs:[...document.querySelectorAll('input')].filter(visible).map(n=>({placeholder:n.placeholder,searchValue:n.value===query,cls:n.className})),matches:matches.map(n=>{const chain=[];for(let i=0;n&&i<4;i++,n=n.parentElement)chain.push({tag:n.tagName,cls:n.className,images:n.querySelectorAll('img').length,links:n.querySelectorAll('a').length});return chain;})};
+            }''', query)
+            import json
+            raise ValueError('当前抖音页面搜索结果未识别；结构诊断：'+json.dumps(structure,ensure_ascii=False))
+        return {"items": items, "profile": profile, "streaks": streaks,
+                "streak_diagnostics": streak_diagnostics,
+                "has_more": len(rows) >= limit and limit < 100}

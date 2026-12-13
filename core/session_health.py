@@ -1,11 +1,11 @@
 """Evidence-based session checks. No verification submission or message action."""
-from spark_console.browser_environment import credential_options
 import asyncio
 import os
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 from core.web_chat import _has_visible_exact_text, _locator_has_visible_match, CONVERSATION_ITEM_SELECTOR, LOGIN_REQUIRED_TEXTS
 from core.account_profile import authenticated_user_id
+from spark_console.browser_pool import isolated_context
 
 ACCOUNT_INFO_URL = 'https://www.douyin.com/passport/account/info/v2/?aid=6383'
 VERIFY_TEXTS = ('请完成安全验证', '短信验证', '请输入验证码', '请输入登录密码', '验证登录密码', '人脸验证', '请在抖音App完成验证', '操作频繁，请稍后再试')
@@ -197,23 +197,14 @@ async def require_session(page, context, *, navigate=False):
 
 
 async def check_saved_session(raw, version):
-    from playwright.async_api import async_playwright
     from spark_console.credentials import CredentialPayload
-    from core.web_chat import WEB_CHAT_URL
     payload = CredentialPayload.parse(bytes(raw), version)
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
-        try:
-            context = await browser.new_context(**credential_options(payload))
-            if payload.cookies_to_add():
-                await context.add_cookies(payload.cookies_to_add())
-            page = await context.new_page()
-            evidence = await open_chat_session(page, context)
-            if evidence.state == 'valid':
-                try:
-                    evidence = replace(evidence, refreshed_storage_state=await context.storage_state())
-                except Exception:
-                    pass
-            return evidence
-        finally:
-            await browser.close()
+    async with isolated_context(payload) as context:
+        page = await context.new_page()
+        evidence = await open_chat_session(page, context)
+        if evidence.state == 'valid':
+            try:
+                evidence = replace(evidence, refreshed_storage_state=await context.storage_state())
+            except Exception:
+                pass
+        return evidence

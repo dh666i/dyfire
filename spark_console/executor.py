@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from inspect import isawaitable
 
@@ -20,12 +21,12 @@ from core.web_chat import (
     TargetNotFoundError,
     UserInfoCollector,
     WebChatLoginRequiredError,
-    ensure_web_chat_authenticated,
     select_web_chat_target,
 )
 from spark_console.credentials import CredentialError, CredentialPayload
-from spark_console.browser_environment import credential_options
-from core.session_health import inspect_session, require_session, wait_for_session, SessionUnavailable
+from spark_console.browser_pool import BrowserSlot
+from core.streak_observation import read_streak_observations
+from core.session_health import require_session, wait_for_session, SessionUnavailable
 
 
 logger = logging.getLogger(__name__)
@@ -56,12 +57,15 @@ class ExecutionResult:
     health_reason: str | None = None
     receipt: dict | None = None
     diagnostics: dict = field(default_factory=dict, repr=False, compare=False)
+    contacts: tuple = field(default=(), repr=False, compare=False)
+    streaks: tuple = field(default=(), repr=False, compare=False)
 
 
 class DouyinExecutor:
     SESSION_IDLE_SECONDS = 180
 
     def __init__(self):
+        self._slot = BrowserSlot()
         self._live: dict[str, object] | None = None
         self._executing = False
 
@@ -112,64 +116,18 @@ class DouyinExecutor:
         )
 
     async def close_session(self) -> None:
-        live = self._live
         self._live = None
-        if not live:
-            return
-        for key in ("context", "browser"):
-            closer = getattr(live.get(key), "close", None)
-            if closer is None:
-                continue
-            try:
-                await closer()
-            except Exception as error:
-                logger.warning(
-                    "browser %s cleanup failed exception=%s",
-                    key,
-                    type(error).__name__,
-                )
-        stop = getattr(live.get("playwright"), "stop", None)
-        if stop is not None:
-            try:
-                await stop()
-            except Exception as error:
-                logger.warning("playwright stop failed exception=%s", type(error).__name__)
+        await self._slot.release(retire=True)
 
     async def _open_browser(self, payload: CredentialPayload):
-        from playwright.async_api import async_playwright
-
-        manager = async_playwright()
-        start = getattr(manager, "start", None)
-        playwright = await start() if start is not None else await manager.__aenter__()
-        browser = None
+        context = await self._slot.open(payload)
         try:
-            browser = await playwright.chromium.launch(headless=True)
-            context = await browser.new_context(**credential_options(payload))
-        except Exception:
-            if browser is not None:
-                try:
-                    await browser.close()
-                except Exception:
-                    logger.debug("browser cleanup after context creation failure unavailable")
-            stop = getattr(playwright, "stop", None)
-            if stop is not None:
-                try:
-                    await stop()
-                except Exception:
-                    logger.debug("playwright cleanup after context creation failure unavailable")
+            page = await context.new_page()
+        except BaseException:
+            await self._slot.release(retire=True)
             raise
-        legacy_cookies = payload.cookies_to_add()
-        if legacy_cookies:
-            await context.add_cookies(legacy_cookies)
-        page = await context.new_page()
-        return {
-            "playwright": playwright,
-            "browser": browser,
-            "context": context,
-            "page": page,
-            "manager": manager,
-            "used_at": time.monotonic(),
-        }
+        return {"browser": self._slot.browser, "context": context, "page": page,
+                "used_at": time.monotonic()}
 
     def _live_matches(
         self,
@@ -218,19 +176,26 @@ class DouyinExecutor:
         on_authenticated: Callable[[str], object] | None = None,
         on_receipt: Callable[[dict], object] | None = None,
     ) -> ExecutionResult:
+        if self._executing:
+            raise RuntimeError("concurrent use of the same executor")
         self._executing = True
         self._diagnostics = {}
+        self._contacts = self._streaks = ()
         try:
             result = await self._execute(cookie_payload, target, message, credential_version,
                 target_sec_uid, on_submitted, message_kind, session_key, on_authenticated,on_receipt)
-            return replace(result, diagnostics=self._diagnostics)
+            return replace(result, diagnostics=self._diagnostics,
+                           contacts=self._contacts, streaks=self._streaks)
+        except asyncio.CancelledError:
+            await self.close_session()
+            raise
         finally:
+            self._contacts = self._streaks = ()
             self._executing = False
 
     async def _execute(self, cookie_payload, target, message, credential_version=1,
                        target_sec_uid=None, on_submitted=None, message_kind='text',
                        session_key=None, on_authenticated=None,on_receipt=None):
-        from playwright.async_api import async_playwright
         from core.tasks import (
             MessageNetworkAckMonitor,
             capture_message_confirmation_baseline,
@@ -245,54 +210,24 @@ class DouyinExecutor:
         refreshed_storage_state = None
         delivery_monitor = None
         user_info = UserInfoCollector()
-        playwright_cm = None
-        context = None
-        browser = None
-        page = None
         reused = False
         user_info_listener_pages: list[object] = []
         try:
             raw_cookie_payload = bytes(cookie_payload)
             credential_fingerprint = hashlib.sha256(raw_cookie_payload).hexdigest()
             payload = CredentialPayload.parse(raw_cookie_payload, credential_version)
-            if session_key:
-                if not self._live_matches(
-                    session_key, credential_version, credential_fingerprint
-                ):
-                    await self.close_session()
-                    live = await self._open_browser(payload)
-                    live["key"] = session_key
-                    live["version"] = credential_version
-                    live["fingerprint"] = credential_fingerprint
-                    self._live = live
-                else:
-                    live = self._live
-                    reused = True
-                context = live["context"]
-                page = live["page"]
-                browser = live["browser"]
+            if (session_key and self._live_matches(session_key, credential_version, credential_fingerprint)
+                    and self._slot.connected() and not getattr(self._live["page"], "is_closed", lambda: False)()):
+                live = self._live
+                reused = True
             else:
-                playwright_cm = async_playwright()
-                playwright = await playwright_cm.__aenter__()
-                browser = await playwright.chromium.launch(headless=True)
-                try:
-                    context = await browser.new_context(**credential_options(payload))
-                except Exception:
-                    try:
-                        await browser.close()
-                    except Exception:
-                        logger.debug("browser cleanup after context creation failure unavailable")
-                    stop = getattr(playwright, "stop", None)
-                    if stop is not None:
-                        try:
-                            await stop()
-                        except Exception:
-                            logger.debug("playwright cleanup after context creation failure unavailable")
-                    raise
-                legacy_cookies = payload.cookies_to_add()
-                if legacy_cookies:
-                    await context.add_cookies(legacy_cookies)
-                page = await context.new_page()
+                if self._live is not None:
+                    self._live = None
+                    await self._slot.release()
+                live = await self._open_browser(payload)
+                live.update(key=session_key, version=credential_version, fingerprint=credential_fingerprint)
+                self._live = live
+            context, page = live["context"], live["page"]
             try:
                 if message_kind == "text":
                     delivery_monitor = MessageNetworkAckMonitor(message)
@@ -311,8 +246,8 @@ class DouyinExecutor:
                         self._live = live
                         context = live["context"]
                         page = live["page"]
-                        browser = live["browser"]
                         if message_kind == "text":
+                            delivery_monitor.detach()
                             delivery_monitor = MessageNetworkAckMonitor(message)
                             delivery_monitor.attach(page)
                         page.on("response", user_info.capture)
@@ -445,18 +380,20 @@ class DouyinExecutor:
                             contact_avatars=user_info.avatar_urls,
                         )
                     message_submitted = sticker_result.submitted
+                    delivery_confirmed = sticker_result.confirmed
+                    receipt = {"source": "native_sticker", "reason": sticker_result.reason,
+                               "message_id": sticker_result.message_id, "confirmed": delivery_confirmed}
+                    if on_receipt is not None and receipt["message_id"]:
+                        value = on_receipt(receipt)
+                        if isawaitable(value):
+                            await value
                     try:
                         refreshed_storage_state = await context.storage_state()
                     except Exception:
                         logger.warning(
                             "native sticker sent but credential refresh failed"
                         )
-                    delivery_confirmed = sticker_result.confirmed
                     if delivery_confirmed:
-                        receipt={'source':'native_sticker','reason':sticker_result.reason,'message_id':sticker_result.message_id}
-                        if on_receipt is not None and receipt['message_id']:
-                            value=on_receipt(receipt)
-                            if isawaitable(value):await value
                         return ExecutionResult(
                             True,
                             ExecutionStage.COMPLETE,
@@ -471,6 +408,7 @@ class DouyinExecutor:
                         "原生续火花已提交，页面未能二次确认",
                         refreshed_storage_state=refreshed_storage_state,
                         contact_avatars=user_info.avatar_urls,
+                        receipt=receipt,
                     )
                 if message_kind != "text":
                     return ExecutionResult(
@@ -594,6 +532,13 @@ class DouyinExecutor:
                 )
             finally:
                 from spark_console.execution_diagnostics import structural_evidence
+                if delivery_confirmed and on_authenticated is not None:
+                    # Read the current window only. No extra navigation or lookup.
+                    try:
+                        self._contacts = tuple(asdict(item) for item in list(user_info.identities.values())[:100])
+                        self._streaks = tuple(await asyncio.wait_for(read_streak_observations(page), 1.0))
+                    except Exception as error:
+                        logger.debug("optional directory refresh skipped type=%s", type(error).__name__)
                 self._diagnostics = await structural_evidence(page) if not delivery_confirmed else {}
                 # A reused page survives across scheduled tasks. Remove the
                 # per-run user-info listener or every task would keep parsing
@@ -618,30 +563,7 @@ class DouyinExecutor:
                     elif self._live is not None:
                         self._live["used_at"] = time.monotonic()
                 else:
-                    try:
-                        if context is not None:
-                            await context.close()
-                    except Exception as error:
-                        logger.warning(
-                            "browser context cleanup failed exception=%s",
-                            type(error).__name__,
-                        )
-                    try:
-                        if browser is not None:
-                            await browser.close()
-                    except Exception as error:
-                        logger.warning(
-                            "browser cleanup failed exception=%s",
-                            type(error).__name__,
-                        )
-                    if playwright_cm is not None:
-                        try:
-                            await playwright_cm.__aexit__(None, None, None)
-                        except Exception as error:
-                            logger.warning(
-                                "playwright cleanup failed exception=%s",
-                                type(error).__name__,
-                            )
+                    await self.close_session()
         except SessionUnavailable as error:
             await self.close_session()
             return ExecutionResult(False, ExecutionStage.AUTHENTICATING,
@@ -664,8 +586,7 @@ class DouyinExecutor:
                 "target_not_found",
                 "已滚动完整聊天列表并尝试搜索，仍未打开目标好友聊天窗口；已安排有限重试",
                 # A virtualized list can temporarily omit a real conversation.
-                # The scheduler bounds this to two delayed retries, so a real
-                # typo still becomes a terminal failure without spamming Douyin.
+                # The scheduler bounds retries to the configured time window.
                 retryable=True,
             )
         except CredentialError:
