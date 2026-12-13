@@ -725,7 +725,7 @@ def install(target, operation_id=''):
         atomic_json(current_file, release)
         atomic_json(ROOT / 'web-installed.json', release)
         write_state(**component_status(release, release, release))
-        write_state(phase='complete', message='更新完成', installed=target,latest=target,**release,runtime=runtime,runtime_drift=False)
+        write_state(phase='complete', message='更新完成', latest=target, **release, runtime=runtime, runtime_drift=False)
         checkpoint(operation_id, stage='complete')
     except Exception:
         write_state(phase='rollback', message='更新未通过检查，正在恢复原版本')
@@ -794,7 +794,7 @@ def install_web(target, operation_id=''):
         persist_images(installed_images(current, release))
         atomic_json(ROOT / 'web-installed.json', release)
         write_state(**component_status(release, current, release))
-        write_state(phase='web_complete', message='Web 更新完成，发送服务未重启', web_installed=target,latest=target,**release,runtime=runtime,runtime_drift=False)
+        write_state(phase='web_complete', message='Web 更新完成，发送服务未重启', latest=target, **release, runtime=runtime, runtime_drift=False)
         checkpoint(operation_id, stage='complete')
     except Exception:
         checkpoint(operation_id, stage='recovering')
@@ -809,7 +809,7 @@ def install_web(target, operation_id=''):
         persist_images(installed_images(current, web_current))
         atomic_json(ROOT / 'web-installed.json', web_current)
         write_state(**component_status(release, current, web_current))
-        write_state(phase='web_failed', message='Web 更新未通过检查，已恢复上一版本', web_installed=web_current['version'])
+        write_state(phase='web_failed', message='Web 更新未通过检查，已恢复上一版本')
         checkpoint(operation_id, stage='rolled_back')
         raise
 
@@ -853,7 +853,7 @@ def rollback(target='', operation_id=''):
         atomic_json(current_file, record)
         atomic_json(ROOT / 'web-installed.json', record)
         write_state(**component_status(current, record, record))
-        write_state(phase='rollback_complete', message='回滚完成', installed=selected['version'])
+        write_state(phase='rollback_complete', message='回滚完成')
         checkpoint(operation_id, stage='complete')
     except Exception:
         checkpoint(operation_id, stage='recovering')
@@ -890,7 +890,10 @@ def component_status(item, current, web_current):
     compatible = (current.get('schema', 1) == item.get('schema', 1)
                   and current.get('compatibility', LEGACY_COMPATIBILITY)
                   == item.get('compatibility', LEGACY_COMPATIBILITY))
-    return dict(component_versions={'web': web_current['version'], 'browser': current['version']},
+    # The daemon merges state across requests. Refresh the legacy API fields
+    # alongside the component versions even when only one service was updated.
+    return dict(installed=current['version'], web_installed=web_current['version'],
+        component_versions={'web': web_current['version'], 'browser': current['version']},
         component_update_available=any(cnb.digest_of(images[name]) != cnb.digest_of(desired[name]) for name in SERVICES)
             and version(item['version']) >= version(web_current['version']),
         web_update_available=version(item['version']) > version(web_current['version']),
@@ -943,7 +946,7 @@ def recover_transaction(journal):
             atomic_json(ROOT / 'web-installed.json', selected)
             write_state(**component_status(selected, previous if web_only else selected, selected))
             write_state(phase='web_complete' if web_only else 'complete', message='已确认上次更新成功',
-                        web_installed=selected['version'], runtime=runtime, runtime_drift=False)
+                        runtime=runtime, runtime_drift=False)
             journal.update(stage='complete')
             return
     journal.update(stage='recovering')
@@ -967,7 +970,7 @@ def recover_transaction(journal):
     atomic_json(ROOT / 'installed.json', previous)
     atomic_json(ROOT / 'web-installed.json', previous_web)
     write_state(**component_status(selected, previous, previous_web))
-    write_state(phase='rolled_back', message='上次更新中断，已恢复原版本', web_installed=previous_web['version'])
+    write_state(phase='rolled_back', message='上次更新中断，已恢复原版本')
     journal.update(stage='rolled_back')
 
 

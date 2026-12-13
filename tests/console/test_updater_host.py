@@ -119,9 +119,27 @@ def test_active_operation_guard_retries_transient_sqlite_database_errors(host, m
 def test_success_records_actual_install(host,monkeypatch):
     module,_,target,calls=host
     monkeypatch.setattr(module,'ready',lambda _:None)
+    module.STATE['web_installed'] = '0.0.1'
     module.install('0.2.0')
     assert json.loads((module.ROOT/'installed.json').read_text())==target
     assert module.STATE['phase']=='complete'
+    assert module.STATE['installed'] == module.STATE['web_installed'] == target['version']
+
+
+def test_check_refreshes_legacy_versions_from_separate_install_records(host, monkeypatch):
+    module, previous, target, calls = host
+    (module.ROOT / 'web-installed.json').write_text(json.dumps(target))
+    module.STATE.update(installed='0.0.1', web_installed='0.0.2')
+    monkeypatch.setattr(module, 'rollback_versions', lambda _: [])
+    monkeypatch.setattr(module, 'runtime_report', lambda *_: {'drift': False})
+    monkeypatch.setattr(module, 'image_layers', lambda _: {})
+
+    module.check_updates()
+
+    status = json.loads((module.QUEUE / 'status.json').read_text(encoding='utf-8'))
+    assert status['installed'] == status['component_versions']['browser'] == previous['version']
+    assert status['web_installed'] == status['component_versions']['web'] == target['version']
+    assert calls == []
 
 
 def test_arbitrary_image_rejected(host):
@@ -159,6 +177,7 @@ def test_rollback_selects_the_newest_allowed_release(host, monkeypatch):
     ]
     assert json.loads((module.ROOT / 'installed.json').read_text())['version'] == '0.1.9'
     assert module.STATE['phase'] == 'rollback_complete'
+    assert module.STATE['installed'] == module.STATE['web_installed'] == '0.1.9'
 
 
 def test_rollback_refuses_active_send_or_login_before_stopping(host, monkeypatch):
