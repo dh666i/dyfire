@@ -5,6 +5,7 @@ different data schema require a separately reviewed migration, not auto-update.
 """
 import base64
 from contextlib import closing
+from http.client import HTTPException
 try:
     import fcntl
 except ImportError:  # pragma: no cover - host service runs on Linux
@@ -99,7 +100,7 @@ def release_for_target(target, operation_id=''):
     if journal.get('operation_id') == operation_id and journal.get('release'):
         release = journal['release']
     else:
-        release = _release_from_payload(_cached_github('/releases/tags/v' + target, force=True), resolve_registry=False)
+        release = _release_from_payload(_release_source('/releases/tags/v' + target, force=True), resolve_registry=False)
     if not release or release.get('version') != target or not pinned_image(release.get('image')):
         raise ValueError('指定正式发行没有可验证的镜像摘要')
     service_images(release)
@@ -111,7 +112,7 @@ def layer_manifest(digest, accept, domestic=False):
     if domestic:
         try:
             return cnb.manifest(digest)[1]
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, HTTPException):
             pass
     return registry('/v2/'+REPOSITORY+'/manifests/'+digest, accept=accept)[0]
 
@@ -119,9 +120,11 @@ def layer_manifest(digest, accept, domestic=False):
 def image_layers(image):
     """Read compressed layer descriptors from this repository's fixed digest."""
     key = cnb.digest_of(image)
-    domestic = image.startswith(cnb.IMAGE + '@')
     if key in _LAYER_CACHE:
         return _LAYER_CACHE[key]
+    # During migration the installed pin still names GHCR. Look up its
+    # identical CNB manifest locally listed in the rollback feed, too.
+    domestic = image.startswith(cnb.IMAGE + '@') or key in _RELEASE_CACHE.get('mirrored_digests', ())
     accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
     if QUEUE.is_dir():write_state()
     manifest = layer_manifest(key, accept, domestic)
@@ -300,7 +303,7 @@ def _manifest(body):
 
 
 def _release_from_payload(release, resolve_registry=True):
-    """Normalize GitHub's release response into the updater's stable contract."""
+    """Check the original GitHub pins before changing the runtime download host."""
     tag = str(release.get('tag_name') or '').removeprefix('v')
     if release.get('draft') or release.get('prerelease') or not re.fullmatch(r'\d+\.\d+\.\d+', tag):
         return {}
@@ -311,7 +314,7 @@ def _release_from_payload(release, resolve_registry=True):
         return {}
     image = manifest.get('image') or ''
     digest = image.removeprefix(IMAGE + '@') if image.startswith(IMAGE + '@') else ''
-    if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest) and resolve_registry:
+    if not digest and resolve_registry and not manifest:
         try:
             _, headers = registry('/v2/' + REPOSITORY + '/manifests/' + tag)
             digest = headers.get('Docker-Content-Digest', '')
@@ -342,7 +345,9 @@ def _release_from_payload(release, resolve_registry=True):
             return {}
         normalized = {}
         for name, item in components.items():
-            if not isinstance(item, dict) or not pinned_image(item.get('image')) or not pinned_image(item.get('index_image')):
+            if not isinstance(item, dict) or any(
+                    not pinned_image(item.get(field)) or not item[field].startswith(IMAGE + '@')
+                    for field in ('image', 'index_image')):
                 return {}
             normalized[name] = {'image': item['image'], 'index_image': item['index_image']}
         if normalized['web']['image'] != normalized_image:
@@ -350,6 +355,10 @@ def _release_from_payload(release, resolve_registry=True):
         result.update(manifest_version=2, manifest_schema=2, schema=compatibility['database'],
                       components=normalized, compatibility=compatibility,
                       release_id=release.get('id'), commit=manifest.get('commit'))
+        if release.get('mirrored') is True:
+            for component in normalized.values():
+                component['image'] = cnb.IMAGE + '@' + cnb.digest_of(component['image'])
+            result['image'] = result['release_image'] = normalized['web']['image']
     elif manifest.get('manifest_version', 1) != 1:
         return {}
     return result
@@ -403,9 +412,34 @@ def github_api(path):
         return json.load(response)
 
 
-def _cached_github(path, ttl=RELEASE_CACHE_SECONDS, force=False):
-    """Cache read-only release metadata so a UI refresh cannot rate-limit GitHub."""
+def _release_source(path, ttl=RELEASE_CACHE_SECONDS, force=False):
+    """One anonymous feed for checks, installs and recent rollbacks."""
     now = time.time()
+    cache = _RELEASE_CACHE.get('cnb')
+    try:
+        if force or not cache or now - cache[0] >= ttl:
+            rows = cnb.feed()
+            mirrored_digests = set()
+            for row in rows:
+                parsed = _release_from_payload(row, resolve_registry=False)
+                if parsed.get('manifest_version') != 2 or not pinned_image(parsed.get('image')):
+                    raise ValueError('CNB 发行清单无效')
+                if row['mirrored']:
+                    mirrored_digests.update(cnb.digest_of(pin) for pin in service_images(parsed).values())
+            _RELEASE_CACHE['cnb'] = (now, rows)
+            _RELEASE_CACHE['mirrored_digests'] = mirrored_digests
+        else:
+            rows = cache[1]
+        if path == '/releases/latest':
+            return rows[0]
+        if path == '/releases?per_page=15':
+            return rows
+        for row in rows:
+            if path == '/releases/tags/' + row['tag_name']:
+                return row
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, HTTPException):
+        _RELEASE_CACHE.pop('cnb', None)
+        _RELEASE_CACHE.pop('mirrored_digests', None)
     cached = _RELEASE_CACHE.get(path)
     if not force and cached and now - cached[0] < ttl:
         return cached[1]
@@ -417,7 +451,7 @@ def _cached_github(path, ttl=RELEASE_CACHE_SECONDS, force=False):
 def release_metadata(version_value=None):
     endpoint = '/releases/latest' if not version_value else '/releases/tags/v' + version_value
     try:
-        release = _cached_github(endpoint)
+        release = _release_source(endpoint)
     except Exception:
         return {}
     return _release_from_payload(release)
@@ -425,7 +459,7 @@ def release_metadata(version_value=None):
 
 def rollback_versions(current_version, limit=3):
     try:
-        releases = _cached_github('/releases?per_page=15')
+        releases = _release_source('/releases?per_page=15')
     except Exception:
         return []
     result = []
@@ -450,10 +484,29 @@ def rollback_versions(current_version, limit=3):
 
 
 def latest(force=False):
-    result = _release_from_payload(_cached_github('/releases/latest', force=force))
+    result = _release_from_payload(_release_source('/releases/latest', force=force))
     if not result or not result.get('image'):
         raise ValueError('正式 Release 没有可验证的镜像摘要')
     return result
+
+
+def pull_release(release, operation_id, *, web_only=False):
+    requested = release['image'] if web_only else compose_value(release)
+    services = WEB_SERVICES if web_only else SERVICES
+    replacements = compose(requested, 'pull', *services)
+    if not replacements:
+        return release
+    # Persist exactly what Docker verified, including mixed CNB/GHCR sources.
+    selected = dict(release)
+    if release['image'] in replacements:
+        selected['image'] = selected['release_image'] = replacements[release['image']]
+    if release.get('components'):
+        selected['components'] = {
+            name: dict(item, image=replacements.get(item['image'], item['image']))
+            for name, item in release['components'].items()
+        }
+    checkpoint(operation_id, release=selected)
+    return selected
 
 
 def compose(image, *args):
@@ -463,19 +516,33 @@ def compose(image, *args):
         except ModuleNotFoundError:
             from image_pull import pull
         images = list(dict.fromkeys(image[service] for service in args[1:])) if isinstance(image, dict) else [image]
+        replacements = {}
         for index, selected in enumerate(images):
             try:layers=image_layers(selected)
             except Exception:layers={}
+            domestic = selected.startswith(cnb.IMAGE + '@')
+            source = 'CNB' if domestic else 'GHCR'
             def publish(value):
                 # The byte counters describe this component, not the whole release.
                 # Keep the active image visible when the next component starts.
-                label = value.get('label', '')
+                label = source + ' · ' + value.get('label', '')
                 if len(images) > 1:
                     label = f'组件 {index + 1}/{len(images)} · {label}'
                 write_state(pull_progress={**value, 'label': label,
                     'image_index': index + 1, 'image_count': len(images)})
-            pull(selected,layers,publish,timeout=IMAGE_PULL_TIMEOUT_SECONDS)
-        return
+            deadline = time.monotonic() + IMAGE_PULL_TIMEOUT_SECONDS if domestic else None
+            try:
+                pull(selected, layers, publish,
+                     timeout=IMAGE_PULL_TIMEOUT_SECONDS // 2 if domestic else IMAGE_PULL_TIMEOUT_SECONDS)
+            except (OSError, RuntimeError):
+                if not domestic:
+                    raise
+                fallback = IMAGE + '@' + cnb.digest_of(selected)
+                source = 'GHCR'
+                publish({'percent': None, 'label': 'CNB 暂不可用，切换到同一摘要的备用镜像'})
+                pull(fallback, layers, publish, timeout=max(1, deadline - time.monotonic()))
+                replacements[selected] = fallback
+        return replacements
     if isinstance(image, dict):
         env = dict(os.environ, SPARK_WEB_IMAGE=image['spark-web'],
                    SPARK_BROWSER_IMAGE=image['spark-auth'],
@@ -622,11 +689,12 @@ def install(target, operation_id=''):
     old_images = installed_images(current, web_current)
     previous_image = current['image'] if len(set(old_images.values())) == 1 else old_images
     next_images = service_images(release)
-    next_image = compose_value(release)
     checkpoint(operation_id, previous=current, previous_web=web_current, stage='pulling')
     plan=combined_download_plan(next_images, old_images)
     write_state(phase='pulling', message='正在下载版本', operation_id=operation_id, download_plan=plan)
-    compose(next_image, 'pull', *SERVICES)
+    release = pull_release(release, operation_id)
+    next_image = compose_value(release)
+    next_images = service_images(release)
     backup = ROOT / 'backups' / time.strftime('%Y%m%d-%H%M%S')
     backup.mkdir(parents=True, mode=0o700)
     write_state(phase='stopping', message='等待当前操作结束并停止服务')
@@ -701,7 +769,7 @@ def install_web(target, operation_id=''):
     checkpoint(operation_id, previous=current, previous_web=web_current, stage='pulling')
     write_state(phase='web_pulling', message='正在下载 Web 版本', operation_id=operation_id,
                 download_plan=download_plan(release['image'],web_current['image']))
-    compose(release['image'], 'pull', *WEB_SERVICES)
+    release = pull_release(release, operation_id, web_only=True)
     try:
         from deploy import web_switch
     except ModuleNotFoundError:
@@ -764,10 +832,10 @@ def rollback(target='', operation_id=''):
     assert_no_active_operations(data_dir)
     old_images = installed_images(current, web_current)
     previous_image = current['image'] if len(set(old_images.values())) == 1 else old_images
-    next_image = compose_value(selected)
     checkpoint(operation_id, previous=current, previous_web=web_current, release=selected, stage='pulling')
     write_state(phase='rollback_pulling', message='正在下载回滚版本', rollback_version=selected['version'], operation_id=operation_id)
-    compose(next_image, 'pull', *SERVICES)
+    selected = pull_release(selected, operation_id)
+    next_image = compose_value(selected)
     # As with a normal install, do not stop services if a send or login
     # operation began while the rollback image was downloading. Keep this
     # outside the recovery block so rejection cannot trigger ``compose up``.
@@ -831,7 +899,7 @@ def component_status(item, current, web_current):
 
 
 def check_updates():
-    item = latest()
+    item = latest(force=True)
     current, web_current = installed_records()
     images = installed_images(current, web_current)
     desired = service_images(item)

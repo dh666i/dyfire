@@ -37,9 +37,12 @@ push 开放镜像写权限，PR 只读。每个候选完成容器验收、安全
 估算用目标 OCI 层与当前运行镜像比较；本机还缓存其他版本时实际可更小。
 估算不可用时不显示假数字，也不阻塞正常更新。
 
-GHCR 仍是当前唯一镜像来源。缓存和分层减少重复下载，但不能消除成都到 GHCR 的网络
-延迟或首次下载；不承诺每次发布固定秒数。后续若实测瓶颈主要在跨境链路，可增加国内
-镜像同步，但应同步同一已验证摘要并校验，不临时换不可信镜像站或重新构建另一份产物。
+从 0.4.17 起，维护者在 GitHub 发布正式版后从本机运行 `python -m scripts.cnb_sync`。
+详见[发布操作](../deploy/README.md#同步正式版到-cnb)。CNB 只分发同一份已验证运行镜像。
+更新器优先读取 CNB 的公开清单，清单不可用时回退 GitHub。每个组件独立拉取，
+CNB 下载重试失败后按相同摘要尝试 GHCR。私有 GHCR 回退需要主机已有读取权限。
+切换下载源不改变版本判断，安装、异常恢复和回滚均记录实际拉取的仓库和摘要。
+清单保留本版及最多三个历史回滚目标。早于首次同步的历史版本仍使用 GHCR。
 
 官方依据：
 
@@ -66,4 +69,4 @@ API/JSON 请求保持 403；有效登录、注册和找回请求均需覆盖公�
 版本和既有数据库 schema 检查后接流量，原固定端口容器替换并验收后切回；旧请求退出后
 清理候选。候选不运行数据库迁移或消息循环。详见 [Web 切换](web-handoff.md)。
 
-完整更新前的快照包含数据库/WAL 的 SHA256、大小、schema、SQLite 完整性与外键校验清单。`python deploy/snapshot_inventory.py --verify` 默认只读，不删除；历史无清单副本标为 legacy，仍可保留恢复。清理必须显式传 `--apply`，没有自动备份或自动删除定时任务。宿主更新器需要同步 `updater.py`、`update_transaction.py`、`image_pull.py`、`snapshot_inventory.py` 及 Web 切换模块。失败恢复原镜像和部署记录，不回写旧数据库，以免重复发送已经提交的任务。
+完整更新前的快照包含数据库/WAL 的 SHA256、大小、schema、SQLite 完整性与外键校验清单。`python deploy/snapshot_inventory.py --verify` 默认只读，历史无清单副本标为 legacy，仍可保留恢复。清理必须显式传 `--apply`，没有自动备份或自动删除定时任务。宿主更新器需要同步 `updater.py`、`cnb.py`、`update_transaction.py`、`image_pull.py`、`snapshot_inventory.py` 及 Web 切换模块。失败恢复原镜像和部署记录，不回写旧数据库，以免重复发送已经提交的任务。

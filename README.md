@@ -19,11 +19,11 @@
 
 - 访问[官方网站](https://dyfire.cn/)使用托管服务。
 - 自行部署请从[部署与更新指南](deploy/README.md)开始。部署前先阅读[配置示例](.env.console.example)并为服务配置独立凭据。
-- 查看当前变更与历史版本：[发行说明](https://github.com/dh666i/dyfire/releases)。
+- 查看[国内发行版与源码](https://cnb.cool/chichi-ai/dyfire/-/releases)或 [GitHub 历史版本](https://github.com/dh666i/dyfire/releases)。
 
 ## 架构与构建
 
-项目由 FastAPI 服务、React 前端和浏览器自动化服务组成。`spark-web` 提供 API 与前端；`spark-auth` 负责登录验证；`spark-worker` 执行任务；`spark-monitor` 汇总运行状态。服务共享受控的数据目录，线上更新使用经过验证的 GHCR 固定摘要镜像。
+项目由 FastAPI 服务、React 前端和浏览器自动化服务组成。`spark-web` 提供 API 与前端，`spark-auth` 负责登录验证，`spark-worker` 执行任务，`spark-monitor` 汇总运行状态。服务共享受控的数据目录。更新器优先从 CNB 免登录拉取正式镜像，按 GitHub 构建时的 SHA-256 摘要校验。
 
 浏览器空闲回收、发送并发配置、待核实记录和好友增量更新见[浏览器运行与回执](docs/browser-runtime.md)。
 

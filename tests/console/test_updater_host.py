@@ -470,10 +470,10 @@ def test_target_release_is_exact_and_accepted_digest_survives_release_changes(ho
     def fetch(path, **kwargs):
         queries.append(path)
         return {'tag_name': 'v0.2.0', 'body': '<!-- dyfire-manifest ' + json.dumps(target) + ' -->'}
-    monkeypatch.setattr(module, '_cached_github', fetch)
+    monkeypatch.setattr(module, '_release_source', fetch)
     first = module._real_release_for_target('0.2.0', '1' * 32)
     assert queries == ['/releases/tags/v0.2.0']
-    monkeypatch.setattr(module, '_cached_github', lambda *a, **k: pytest.fail('must reuse accepted digest'))
+    monkeypatch.setattr(module, '_release_source', lambda *a, **k: pytest.fail('must reuse accepted digest'))
     assert module._real_release_for_target('0.2.0', '1' * 32) == first
     with pytest.raises(ValueError, match='指定正式发行'):
         module._real_release_for_target('0.3.0', '1' * 32)

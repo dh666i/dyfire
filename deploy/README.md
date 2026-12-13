@@ -4,20 +4,25 @@
 
 ## 启用条件
 
-1. 首次部署经过验证，镜像为 `ghcr.io/dh666i/dyfire@sha256:...` 的完整摘要。
+1. 首次部署使用经过验证的完整摘要。支持 `docker.cnb.cool/chichi-ai/dyfire@sha256:...` 和 `ghcr.io/dh666i/dyfire@sha256:...`，Web 与 Browser 各有独立摘要。
 2. `installed.json` 记录实际部署的 `version`、数据兼容 `schema`（目前为 1）、`image`；组件发行还记录 `components.web/browser` 与 `compatibility`。新 Release 清单的 `schema: 2` 是保护旧更新器的清单版本，新更新器会把 `compatibility.database` 规范化为安装记录的 `schema`。不得填写尚未部署的镜像。
-3. 公开仓库读取 Release 不需要令牌；若保留私有凭据，令牌置于 `secrets/github.read.token`，root 所有、0600 权限。令牌只需读取仓库内容与发行信息。另用有 read:packages 权限的凭据在主机完成 `docker login ghcr.io`，不写入网页或仓库。
+3. CNB 的公开更新清单和镜像可匿名读取。需要在 CNB 故障时使用私有 GHCR 或回滚到未同步的旧版本时，可保留宿主机的 GHCR 只读登录。可选的 GitHub API 只读令牌放在 `secrets/github.read.token`，root 所有、0600 权限。
 4. 每个可更新发行版使用 `vX.Y.Z` 标签。main 同一提交的质量门禁、两类候选容器验收和安全扫描通过后，标签工作流直接提升已验证摘要并发布 Release，不重新构建。发行说明包含 `dyfire-manifest` JSON 注释，记录与镜像实际一致的版本、组件摘要及兼容协议。草稿和预发行版永不参与自动更新。
 5. 复制 `dyfire-updater.service` 到 systemd 服务目录并启用。没有完成上述配置，网页保持“更新服务暂未连接”。
 
-## 可选的 Gitee 下载加速
+## 同步正式版到 CNB
 
-GitHub 继续负责构建、检查和发布。正式发布成功后，`gitee.yml` 将主分支、当次标签和更新说明同步到 [Gitee](https://gitee.com/chichiai/dyfire)。可以从 main 手动运行 **Sync verified release to Gitee** 补传最新正式版。同步只做快进，遇到两端历史分叉时停止。
+GitHub Actions 通过验证并发布正式版后，在已登录 GitHub CLI 和 CNB CLI 的维护电脑上，从项目根目录运行一次：
 
-- 在 GitHub 仓库的 Actions Secrets 中配置 `GITEE_TOKEN`，仅给目标仓库的代码推送与 Release 管理权限。过期后在此处更换。原令牌不下发到服务器。
-- 成都宿主机使用 Docker 的 containerd 镜像存储、`ctr` 和 Python `cryptography`。宿主机独立生成 X25519 密钥并以 0600 模式保存到 `/opt/dyfire/secrets/gitee-cache.pem`。仅把 32 字节原始公钥的 Base64 值填入 GitHub Actions 变量 `DYFIRE_GITEE_PUBLIC_KEY`。未设置公钥时只同步代码和说明。
-- 同步加密的 OCI 清单和 64 KiB 至 512 MiB 的压缩层，每片最多 32 MiB 加密前数据。按公钥、摘要和序号复用附件。`dyfire-cache-v1` 为更新器保留的预发布，超过 920 MB 预算时仅回收其中不再被当前版本引用的自动生成分片。其他附件、正式 Release 和 Git 标签均保留。
-- 更新器只读取本机缺失的层。每片经过认证解密，整层通过原发布 SHA-256 校验后才导入，Docker 最后核对固定摘要。Gitee 失败或缺少依赖时由 GHCR 继续下载。GitHub 与 GHCR 的访问仍需保留。新建仓库或授权过期后，应从服务器实际验证一个附件的下载和解密。
+```powershell
+python -m scripts.cnb_sync
+```
+
+- 使用 Git、Python、Node.js、npm 和 `gh`。首次授权或授权过期时，可运行 `npx --yes @cnbcool/cnb-cli@1.25.39 login --host cnb.cool`。无需在服务器或 GitHub 设置 CNB 个人令牌。
+- 命令核对最新正式版、标签与原始 `release-candidate` 构建记录。请在构建记录保留期内完成首次同步。只推送 GitHub 上已有的 main 与本次标签，遇到历史分叉或镜像标签冲突即停止。
+- GitHub 仅导出正式版的两份运行清单、镜像配置和 CNB 缺少的压缩层。本机核对后上传一天有效的中转包。CNB 使用本次流水线的授权导入，镜像标签为 `web-X.Y.Z` 和 `browser-X.Y.Z`。
+- 两个组件的摘要经匿名校验后，发布 [dyfire-releases.json](https://cnb.cool/chichi-ai/dyfire/-/releases/latest/download/dyfire-releases.json)。相同版本可以重复运行，已就绪的镜像会跳过传输。同步与安装分开，安装仍从后台「检查更新」进入。
+- 新版宿主更新器请一并安装 `deploy/cnb.py`、`deploy/image_pull.py`、`deploy/updater.py` 和原有更新模块。安装后重启 `dyfire-updater`。无需为切换下载源重建业务容器。
 
 ## 更新过程
 

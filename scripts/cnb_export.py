@@ -34,6 +34,7 @@ def export(manifest, destination):
     github = ghcr_token()
     anonymous = cnb.anonymous_token()
     layers = {}
+    configs = set()
     reused = 0
     with ZipFile(destination, 'x') as archive:
         for name, item in manifest['components'].items():
@@ -44,11 +45,14 @@ def export(manifest, destination):
                 raise ValueError('Invalid GHCR manifest')
             archive.writestr(name + '.json', raw)
             content = json.loads(raw)
+            # Skopeo reads the runtime configuration from its local dir: source
+            # even when the destination already has every filesystem layer.
+            configs.add(content['config']['digest'])
             for part in [content['config'], *content['layers']]:
                 if layers.setdefault(part['digest'], part['size']) != part['size']:
                     raise ValueError('Inconsistent layer size')
         for digest, size in layers.items():
-            if cnb.exists(digest, anonymous):
+            if digest not in configs and cnb.exists(digest, anonymous):
                 reused += size
                 continue
             with source('blobs', digest, github) as response, archive.open(digest[7:], 'w') as target:
