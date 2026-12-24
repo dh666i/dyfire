@@ -197,6 +197,13 @@ def _source(tmp_path: Path, *, populated: bool = True):
                 "submitted_at": STAMP, "started_at": STAMP, "finished_at": STAMP + timedelta(seconds=5),
                 "message_digest": "m" * 64,
             }],
+            "task_schedule_policies": [{
+                "task_id": "task-enabled", "pause_start": "2024-03-03", "pause_end": "2024-03-05",
+                "window_minutes": 15, "preflight": True, "checked_for": STAMP + timedelta(days=1),
+            }],
+            "task_retry_origins": [{
+                "run_id": "finished-run", "scheduled_for": STAMP - timedelta(minutes=3),
+            }],
             "task_health_retries": [{
                 "run_id": "finished-run", "task_revision": STAMP, "expires_at": STAMP, "last_reason": "history",
             }],
@@ -272,6 +279,8 @@ def test_postgres_migration_preserves_every_row_cookie_and_schedule(tmp_path, po
         assert report.applied is True
         assert report.table_rows["douyin_accounts"] == 2
         assert report.table_rows["spark_tasks"] == 2
+        assert report.table_rows["task_schedule_policies"] == 1
+        assert report.table_rows["task_retry_origins"] == 1
         assert _snapshot(postgres_target) == before
         assert hashlib.sha256(source.read_bytes()).digest() == original_file
 
