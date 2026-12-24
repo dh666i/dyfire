@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from uuid import uuid4
 from dataclasses import dataclass
 
 from core.message_rows import ROW_EVIDENCE
@@ -65,46 +66,85 @@ _STICKER_ROWS = r"""() => {
   if (!root) return [];
   const evidence = (""" + ROW_EVIDENCE + r""");
   const ids = '[data-server-message-id],[data-message-id],[data-msg-id],[data-msgid]';
-  const bubbles = '[data-client-message-id],[data-direction],[data-is-self],[class*="bubble" i],[class*="message" i],li[role="listitem"]';
-  const media = '[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i],img,video,canvas';
+  const bubbles = '[data-client-message-id],[data-direction],[data-is-self],[data-owner],[data-self],[data-e2e*="msg" i],[data-testid*="message" i],[class*="outgoing" i],[class*="bubble" i],[class*="message" i],li[role="listitem"]';
+  const media = '[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i],[data-sticker-name],[data-emoji-name],img,video,canvas';
   const skip = '[contenteditable="true"],textarea,[class*="chat-input-"],[class*="messageEditor"],[class*="emojiPanel" i],[class*="stickerPanel" i],[class*="avatar" i],[role="dialog"]';
-  const seen = new Set(), result = [];
+  const seen = new Set(), result = [], unique = new Map();
+  // A prepended historical sticker must not make an old anonymous tail look new.
+  // Weak keys track DOM identity only for the lifetime of the current document.
+  const anonymous = window.__sparkStickerNodes ||= {
+    nodes: new WeakMap(), prefix: 'media:' + performance.timeOrigin + ':', next: 0
+  };
+  const nodeKey = node => {
+    if (!anonymous.nodes.has(node)) anonymous.nodes.set(node, anonymous.prefix + (++anonymous.next));
+    return anonymous.nodes.get(node);
+  };
   for (const item of root.querySelectorAll(media)) {
     const node = item.closest(ids) || item.closest(bubbles);
     if (!node || !root.contains(node) || seen.has(node) || item.closest(skip) || !node.getClientRects().length) continue;
-    const row = evidence(node, root);
+    if (item.closest('[data-message-type="image"],[data-message-type="video"],[data-message-type="text"]')) continue;
+    // A full-width row is often centered; the actual bubble is aligned right.
+    const row = evidence(node, root, item);
     if (!row) continue;
     const {id, client, failed, pending} = row;
     const sticker = item.closest('[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i]') ||
-                    /续火花/.test(item.alt || item.title || '');
+                    [item.alt, item.title, item.getAttribute('aria-label'), item.dataset.stickerName,
+                     item.dataset.emojiName, node.getAttribute('aria-label')].some(label => label?.includes('续火花'));
     if (!id && !client && !sticker) continue;
-    const key = id ? 'id:'+id : client ? 'local:'+client : 'media:'+(item.alt || item.title || item.tagName);
+    const key = id ? 'id:'+id : client ? 'local:'+client : nodeKey(node);
     seen.add(node);
-    result.push({key, id: id || null, client, failed, pending});
+    const previous = unique.get(key);
+    if (previous) {
+      // Conflicting renders must never promote a pending or failed bubble.
+      previous.failed ||= failed;
+      previous.pending ||= pending;
+      previous.client ||= client;
+      continue;
+    }
+    const entry = {key, id: id || null, client, failed, pending};
+    if (id || client) unique.set(key, entry);
+    result.push(entry);
   }
   return result;
 }"""
 _SNAPSHOT_SCRIPT = _STICKER_ROWS
-_WAIT_SCRIPT = r"""({baseline, includePending=false}) => {
+_WAIT_SCRIPT = r"""({baseline, includePending=false, token='', diagnose=false}) => {
   if (!Array.isArray(baseline)) return false;
   const before = new Map();
   const clients = new Set(baseline.map(row => row.client).filter(Boolean));
   for (const entry of baseline) before.set(entry.key, (before.get(entry.key)||0)+1);
+  const rows = (""" + _STICKER_ROWS + r""")();
+  // Keep a single bounded correlation across polls on this page. A recycled
+  // list is safe only if we saw this same new client row pending at the tail.
+  let state = window.__sparkStickerPoll;
+  if (!token || state?.token !== token) {
+    state = {token, client:''};
+    if (token) window.__sparkStickerPoll = state;
+  }
   const added = [];
   let anchorSeen = !baseline.length;
-  for (const entry of (""" + _STICKER_ROWS + r""")()) {
+  for (const entry of rows) {
     const count = before.get(entry.key) || 0;
     if (count || clients.has(entry.client)) {
       if (count) before.set(entry.key, count-1);
-      anchorSeen = true;
-      // History loaded above an existing row is not a new send.
+      anchorSeen = entry.key === baseline.at(-1)?.key ||
+        Boolean(entry.client && entry.client === baseline.at(-1)?.client);
       added.length = 0;
       continue;
     }
-    if (anchorSeen && !entry.failed) added.push(entry);
+    if (entry.failed && entry !== rows.at(-1)) continue;
+    if (anchorSeen || (state.client && entry.client === state.client)) added.push(entry);
   }
-  if (added.length !== 1) return false;
-  const entry = added[0];
+  const entry = added.length === 1 ? added[0] : null;
+  const reason = !rows.length ? 'no_outgoing_media' :
+    added.length > 1 ? 'ambiguous_media' : !entry ? (anchorSeen ? 'no_new_media' : 'list_replaced') :
+    entry.failed ? 'failed_row' : entry.pending ? 'pending_row' : 'new_outgoing_sticker';
+  if (diagnose) return reason;
+  if (!entry || entry.failed || rows.at(-1) !== entry) {
+    if (added.length || anchorSeen) state.client = '';
+    return false;
+  }
+  if (entry.pending && anchorSeen && entry.client) state.client = entry.client;
   if (entry.pending && !(includePending && entry.id)) return false;
   return {source:'dom', reason:'new_outgoing_sticker', messageId:entry.id, pending:entry.pending};
 }"""
@@ -194,11 +234,11 @@ async def _editor_has_payload(page) -> bool:
         return False
 
 
-async def _confirm(page, baseline, timeout: int):
+async def _confirm(page, baseline, timeout: int, token: str):
     if not isinstance(baseline, list):
         raise NativeStickerSubmissionError("发送前消息列表未能读取，暂时无法核实结果")
     try:
-        handle = await page.wait_for_function(_WAIT_SCRIPT, arg={"baseline": baseline}, polling=200, timeout=timeout)
+        handle = await page.wait_for_function(_WAIT_SCRIPT, arg={"baseline": baseline, "token": token}, polling=200, timeout=timeout)
         value = handle
         json_value = getattr(handle, 'json_value', None)
         if callable(json_value):
@@ -226,25 +266,15 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
     item = await _find_item(panel, name)
     if item is None:
         raise NativeStickerPreparationError(f"在抖音表情面板中找不到“{name}”")
-    # Take the baseline after the panel loads, just before selecting the item.
-    # Delayed history rows are then included in the original conversation.
+    # Some composer versions dispatch immediately on click. Verify actionability
+    # without clicking, then commit the durable boundary before either action.
     try:
+        await item.click(trial=True, timeout=2500)
         baseline = await page.evaluate(_SNAPSHOT_SCRIPT)
-    except Exception:
-        baseline = None
-    try:
-        await item.click(force=True)
+        if not isinstance(baseline, list):
+            raise ValueError("invalid chat snapshot")
     except Exception as error:
-        # Selecting an item is still a preparation step. In particular, a
-        # detached/closed panel means the click was not dispatched; do not
-        # report a submitted run or consume the worker's retry boundary.
-        raise NativeStickerPreparationError("抖音表情面板已关闭，未能选择原生续火花") from error
-
-    # Douyin's current composer stages the native item and sends it with Enter.
-    # A few builds send immediately on item click; pressing Enter against the
-    # now-empty composer is a no-op there. Either way the durable checkpoint is
-    # recorded only after the item click succeeded and immediately before the
-    # actual keyboard send action.
+        raise NativeStickerPreparationError("无法确认表情或聊天列表已就绪，尚未发送") from error
     if on_submitted is not None:
         try:
             result = on_submitted()
@@ -253,6 +283,10 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
         except Exception as error:
             raise NativeStickerPreparationError("发送前安全记录失败，本次未执行发送") from error
     try:
+        await item.click(timeout=3000)
+    except Exception as error:
+        raise NativeStickerSubmissionError("表情点选结果不明，请先核对聊天记录，系统不会重发") from error
+    try:
         await page.locator(CHAT_EDITOR_SELECTOR).first.press('Enter')
     except Exception as error:
         raise NativeStickerSubmissionError("原生续火花已进入发送步骤，但发送按键操作中断") from error
@@ -260,19 +294,28 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
         await page.keyboard.press('Escape')
     except Exception:
         pass
+    token = uuid4().hex
     try:
-        evidence = await _confirm(page, baseline, timeout)
+        evidence = await _confirm(page, baseline, timeout, token)
     except NativeStickerSubmissionError as error:
         # A late DOM update can arrive between Playwright's timeout and cleanup.
         # Preserve a unique pending ID for a read-only check, never retry the click.
         try:
             evidence = await asyncio.wait_for(
-                page.evaluate(_WAIT_SCRIPT, {"baseline": baseline, "includePending": True}),
+                page.evaluate(_WAIT_SCRIPT, {"baseline": baseline, "token": token, "includePending": True}),
                 timeout=1,
             )
         except Exception:
             raise error
         if not isinstance(evidence, dict) or evidence.get("source") != "dom" or not evidence.get("messageId"):
+            try:
+                reason = await asyncio.wait_for(page.evaluate(
+                    _WAIT_SCRIPT, {"baseline": baseline, "token": token, "diagnose": True}), 1)
+                if reason in ("no_outgoing_media", "ambiguous_media", "no_new_media",
+                              "list_replaced", "failed_row", "pending_row"):
+                    error.observation = reason
+            except Exception:
+                pass
             raise error
     return NativeStickerSendResult(
         True, not evidence.get("pending"), str(evidence.get("reason") or "new_outgoing_sticker"),

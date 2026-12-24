@@ -170,6 +170,10 @@ class Worker:
                         "task_inactive",
                         "任务已暂停或不存在",
                     )
+                from spark_console.services.schedule_policy import blocked_for_run
+                skip = blocked_for_run(db, run, current_time)
+                if skip:
+                    return finish_run(run, "skipped", "user_skip", current_time, *skip)
                 owner = db.get(User, task.owner_user_id)
                 if owner is None or owner.status != "active":
                     return finish_run(
@@ -546,7 +550,7 @@ class Worker:
     def _record_receipt(self, run_id, value, *, account_id, target_uid):
         import json
         identifier = platform_message_id(value.get('message_id'))
-        if not identifier:
+        if not identifier and not value.get("confirmed", True):
             return
         with session_scope(self.engine) as db:
             run = db.get(TaskRun, run_id)
@@ -562,6 +566,7 @@ class Worker:
             receipt.update(account_id=account_id, target_uid=target_uid)
             run.receipt_json = json.dumps(receipt, separators=(',', ':'))
             record_event(run, 'receipt', 'confirming',
+                         '页面已显示发出，未取得可关联的消息编号' if not identifier else
                          '已取得可关联的平台消息回执' if confirmed else '已记录消息编号，等待核实发送结果')
 
     def _record_authenticated_identity(self, run_id, account_id, expected, uid, now):
@@ -579,6 +584,10 @@ class Worker:
         checkpoint_time = submitted_at or self._clock()
         try:
             with session_scope(self.engine) as db:
+                from spark_console.services.schedule_policy import blocked_for_run
+                current = db.get(TaskRun, run_id)
+                if current and blocked_for_run(db, current, checkpoint_time):
+                    raise RuntimeError("schedule window closed")
                 pending = db.get(TaskHealthRetry, run_id)
                 if pending is not None:
                     from spark_console.health_retry import invalid_reason
@@ -673,7 +682,7 @@ class Worker:
                             with db.begin_nested():
                                 if avatars:
                                     account_service.sync_contact_avatars(account_id, avatars)
-                                if (contacts or streaks) and result.stage == ExecutionStage.COMPLETE:
+                                if (contacts or streaks) and result.stage in (ExecutionStage.COMPLETE, ExecutionStage.SUBMITTED):
                                     from spark_console.services.directory import refresh_known_contacts
                                     refresh_known_contacts(db, account_id, contacts, streaks)
                         except Exception:
@@ -718,7 +727,7 @@ class Worker:
                     else:
                         error_code = "delivery_confirmation_unavailable"
                         error_summary = "消息已提交，但执行器中断，未自动重复发送"
-                    return finish_run(
+                    finished_run = finish_run(
                         run,
                         "submitted_unconfirmed",
                         "submitted",
@@ -727,6 +736,20 @@ class Worker:
                         error_summary,
                     )
 
+                    if run.receipt_json:
+                        try:
+                            with db.begin_nested():
+                                from spark_console.services.probes import queue_receipt_check
+                                queue_receipt_check(db, run, task, finished_at)
+                        except Exception:
+                            logger.warning("optional read-only receipt check not queued")
+                    return finished_run
+
+                if not crossed_submit_boundary and not result.success:
+                    from spark_console.services.schedule_policy import blocked_for_run
+                    skip = blocked_for_run(db, run, finished_at)
+                    if skip:
+                        return finish_run(run, "skipped", "user_skip", finished_at, *skip)
                 from spark_console.run_attempts import save as save_attempt
                 save_attempt(run, "success" if result.success else "failed", result.stage,
                              finished_at, result.error_summary)
@@ -820,6 +843,9 @@ class Worker:
             return None
         delay = delays[run.attempt - 1]
         retry_after = now + delay
+        from spark_console.services.schedule_policy import blocked_for_run
+        if blocked_for_run(db, run, retry_after):
+            return None
         minutes = int(delay.total_seconds() // 60)
         task.next_run_at = retry_after
         if error_code in {"target_not_found", "conversation_not_opened"}:

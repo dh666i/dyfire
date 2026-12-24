@@ -77,6 +77,11 @@ def wait_for_candidate(commit, directory, timeout):
             directory.mkdir(parents=True, exist_ok=True)
             subprocess.run(['gh', 'run', 'download', str(run_id), '--repo', REPO,
                             '--name', 'release-candidate', '--dir', str(directory)], check=True)
+            subprocess.run([
+                'gh', 'attestation', 'verify', str(directory / 'candidate.json'),
+                '--repo', REPO, '--signer-workflow', REPO + '/.github/workflows/build.yml',
+                '--source-ref', 'refs/heads/main', '--source-digest', commit,
+            ], check=True)
             return run_id
         if matches and all(run.get('status') == 'completed' for run in matches):
             raise RuntimeError('The exact main commit did not pass validation; refusing to publish')

@@ -372,8 +372,13 @@ async def run_loop() -> None:
     try:
         from spark_console.auth_dispatch import dispatch
         background_turn=0
+        next_preflight=0.0
         async def background():
-            nonlocal background_turn
+            nonlocal background_turn, next_preflight
+            if loop.time() >= next_preflight:
+                from spark_console.services.schedule_policy import enqueue_preflight
+                next_preflight=loop.time()+30
+                await _run_background_action(lambda:enqueue_preflight(engine))
             from spark_console.health_worker import process_health_check
             from spark_console.services.directory import enqueue_due_directory_syncs, process_directory_job
             from spark_console.services.probes import process

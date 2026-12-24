@@ -624,3 +624,15 @@ def test_all_component_health_is_verified_after_starting(host, monkeypatch):
     monkeypatch.setattr(module, 'runtime_report', lambda *a: {'drift': True, 'services': {'spark-auth': {'health': 'unhealthy'}}})
     with pytest.raises(RuntimeError, match='健康检查'):
         module._real_verify_runtime(target['version'], target['image'])
+
+
+def test_component_plan_uses_service_digests_and_compatibility(host):
+    module, old, target, _ = host
+    assert module.component_status(old,old,old)["recommended_action"] == "none"
+    status = module.component_status(target,old,old)
+    assert status["recommended_action"] == "install" and set(status["changed_services"]) == set(module.SERVICES)
+    web_only = dict(target,components={"web":{"image":target["image"]},"browser":{"image":old["image"]}})
+    status = module.component_status(web_only,old,old)
+    assert "spark-monitor" in status["changed_services"] and status["recommended_action"] == "install"
+    status = module.component_status(target,target,old)
+    assert status["recommended_action"] == "install-web" and status["changed_services"] == ["spark-web"]

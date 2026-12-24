@@ -91,3 +91,12 @@ html .drawer .contact-row .contact-name-line > b { min-width:0; overflow:hidden;
   html .drawer .streak-picker-filters .input { font-size:12px; min-height:42px; }
 }
 @media(prefers-reduced-motion:reduce) { button.streak-summary { transition:none; } .streak-read-status svg { animation:none; } }
+
+.streak-calendar>div { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:5px; margin-block:10px; }
+.streak-calendar button { font:inherit; font-size:12px; min-height:32px; border-radius:9px; color:inherit; background:color-mix(in srgb,currentColor 5%,transparent); }
+.streak-calendar button[data-state="active"] { background:rgba(250,114,25,.23); }
+.streak-calendar button[data-state="recovering"] { background:rgba(246,190,25,.22); }
+.streak-calendar button[data-state="broken"] { background:rgba(236,70,60,.19); }
+.streak-calendar button[aria-pressed="true"] { outline:2px solid #e96b24; }
+.streak-calendar p { font-size:14px; margin:6px 0; }
+.streak-calendar small { display:block; font-size:12px; line-height:1.6; opacity:.82; }

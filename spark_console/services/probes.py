@@ -42,7 +42,16 @@ def queue(db,user,task_id,*,run_id=None):
         run=db.get(TaskRun,run_id)
         if run is None or run.task_id!=task.id or run.status!='submitted_unconfirmed':raise ValidationError('此记录无需结果核对')
     recent=db.scalar(select(TaskProbe).where(TaskProbe.kind==('reconcile' if run_id else 'selfcheck'),TaskProbe.task_id==task.id,TaskProbe.run_id==run_id,TaskProbe.created_at>utc_now()-timedelta(minutes=2)).order_by(TaskProbe.created_at.desc()).limit(1))
-    if recent:return recent
+    if recent:
+        if run_id and recent.status == 'queued':
+            payload = json.loads(recent.result_json or '{}')
+            if payload.pop('automatic', False):
+                payload.pop('not_before', None)
+                payload['revision'] = task.updated_at.isoformat()
+                recent.actor_id = user.id
+                recent.result_json = json.dumps(payload)
+                AuditService(db).write(user.id, 'run.check_requested', 'task_run', run_id)
+        return recent
     active=db.scalar(select(TaskProbe.id).join(SparkTask,TaskProbe.task_id==SparkTask.id).where(
         SparkTask.douyin_account_id==account.id,TaskProbe.status.in_(('queued','running'))).limit(1))
     if active:raise Conflict('该账号已有检查正在等待或执行，请先查看检查结果')
@@ -134,6 +143,32 @@ def queue_account_patrol(db,user,account_id,*,cursor='',batch_size=10,patrol_id=
     return row
 
 
+def can_reconcile(db, run, task):
+    if not run or run.status != 'submitted_unconfirmed' or not run.receipt_json or not task:
+        return False
+    binding = db.get(SparkTaskTargetIdentity, task.id)
+    return bool(binding and _receipt_id(run, task, binding.sec_uid))
+
+
+def queue_receipt_check(db, run, task, now):
+    """One deferred read for a fresh, identity-bound receipt. No retries."""
+    if not can_reconcile(db, run, task):
+        return False
+    receipt = json.loads(run.receipt_json)
+    if receipt.get('schema') != 2 or not receipt.get('observed_at'):
+        return False
+    if db.scalar(select(TaskProbe.id).where(TaskProbe.run_id == run.id).limit(1)):
+        return False
+    account = db.get(DouyinAccount, task.douyin_account_id)
+    identity = db.get(DouyinAccountIdentity, task.douyin_account_id)
+    if not account or account.validation_state != 'valid' or not identity or not identity.douyin_user_id:
+        return False
+    db.add(TaskProbe(task_id=task.id, run_id=run.id, owner_id=task.owner_user_id, kind='reconcile',
+                     created_at=now, result_json=json.dumps({'revision':patrol_revision(task.updated_at),
+                     'automatic': True, 'not_before':(now+timedelta(seconds=60)).timestamp()})))
+    return True
+
+
 def _receipt_id(run, task, uid):
     if not run or run.task_id != task.id or not uid or not run.receipt_json:
         return None
@@ -164,8 +199,10 @@ async def process(engine,cipher,reader=None):
             task=db.get(SparkTask,row.task_id);account=db.get(DouyinAccount,task.douyin_account_id) if task and task.douyin_account_id else None
             user=db.get(User,row.owner_id)
             payload=json.loads(row.result_json or '{}')
+            if payload.get('automatic') and payload.get('not_before', 0) > now.timestamp():
+                continue
             patrol_targets=payload.get('targets',[]) if row.kind=='patrol' else []
-            if not task or not account or account.owner_user_id!=task.owner_user_id or not user or user.status!='active' or (row.kind!='patrol' and payload.get('revision')!=task.updated_at.isoformat()) or (row.kind=='patrol' and not patrol_targets):
+            if not task or not account or account.owner_user_id!=task.owner_user_id or not user or user.status!='active' or (row.kind!='patrol' and payload.get('revision')!=(patrol_revision(task.updated_at) if payload.get('automatic') else task.updated_at.isoformat())) or (row.kind=='patrol' and not patrol_targets):
                 row.status='failed';row.finished_at=now;row.result_json=json.dumps({'summary':'任务或账号已变化，请重新发起自检'});return True
             lease_seconds = 240 if row.kind == 'patrol' else 180
             imminent=db.scalar(select(SparkTask.id).where(SparkTask.douyin_account_id==account.id,SparkTask.enabled.is_(True),SparkTask.next_run_at<=now+timedelta(seconds=lease_seconds)).limit(1))
@@ -183,6 +220,14 @@ async def process(engine,cipher,reader=None):
         identity=db.get(DouyinAccountIdentity,account.id)
         run=db.get(TaskRun,row.run_id) if row.run_id else None
         msg_id = _receipt_id(run, task, uid)
+        if payload.get("automatic") and row.kind == "reconcile" and (
+                not msg_id or not run or run.status != "submitted_unconfirmed" or
+                not identity or not identity.douyin_user_id or account.validation_state != "valid"):
+            row.status = "failed"
+            row.finished_at = now
+            row.result_json = json.dumps({"error_code":"context_changed","summary":"账号、好友或回执已变化，未执行自动核对"})
+            release(db, account_id, identifier)
+            return True
         try:
             raw=AccountService(db,cipher,AuditService(db)).decrypt_for_worker(account.id)
         except Exception:

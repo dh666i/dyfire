@@ -67,6 +67,8 @@ def test_task_menu_escapes_animated_rows_and_keeps_probe_feedback(browser_site, 
         trigger.press('ArrowDown')
         expect(menu.get_by_role('menuitem', name='运行前自检', exact=True)).to_be_focused()
         page.keyboard.press('ArrowDown')
+        expect(menu.get_by_role('menuitem', name='发送安排', exact=True)).to_be_focused()
+        page.keyboard.press('ArrowDown')
         expect(menu.get_by_role('menuitem', name='删除任务', exact=True)).to_be_focused()
         page.keyboard.press('Escape')
         expect(trigger).to_be_focused()

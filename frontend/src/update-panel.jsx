@@ -71,6 +71,9 @@ export default function UpdateReleasePanel({update, data, onFeedback, api, Card,
       <div><small>最新版本</small><strong className={availability.fullAvailable ? 'update-new' : ''}>{availability.latest}</strong></div>
     </div>
     {update?.release_body && <AnimatedDetails className="update-release-notes"><summary>{update.release_name || '查看版本说明'}</summary><pre>{update.release_body}</pre></AnimatedDetails>}
+    {availability.fullAvailable&&update?.recommended_action==='install'&&
+      <p className="update-compatibility-note">建议完整更新。{Array.isArray(update.changed_services)&&update.changed_services.map(s=>({'spark-worker':'发送','spark-auth':'登录','spark-monitor':'监控','spark-web':'网页'}[s])).filter(Boolean).join('、')}服务有变化。</p>}
+    {availability.fullAvailable&&update?.recommended_action==='install-web'&&<p className="muted-copy">仅网页镜像有变化，建议只更新网页。</p>}
     <p className="muted-copy">仅更新网页不重启登录和发送服务。</p>
     {!availability.webAllowed && <p className="update-compatibility-note" id="web-update-compatibility">{update?.web_update_reason || '此版本需要同步升级登录和发送服务，请选择完整更新。'}</p>}
     {availability.fullAvailable && !availability.webAvailable && <p className="muted-copy">网页已是最新版本，登录与发送服务可通过完整更新升级。</p>}

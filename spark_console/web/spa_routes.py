@@ -16,6 +16,7 @@ from sqlalchemy import case, func, or_, select
 
 from spark_console.db import session_scope
 from spark_console.web.contracts import AppBootstrap
+from spark_console.delivery_health import delivery_result
 from spark_console.models import (
     AuditEvent,
     AccountIncident,
@@ -77,6 +78,8 @@ def _task_payload(db, tasks):
             select(SparkTaskTargetIdentity).where(SparkTaskTargetIdentity.task_id.in_(task_ids))
         ).all()
     } if task_ids else {}
+    from spark_console.services.schedule_policy import policies, view
+    policies_by_task = policies(db, task_ids)
     avatars = task_avatar_map(db, tasks)
     streaks = task_snapshot_map(db, tasks, identities)
     return [
@@ -87,6 +90,7 @@ def _task_payload(db, tasks):
             "sec_uid": identities[t.id].sec_uid if identities.get(t.id) else "",
             "time": t.send_time,
             "next_run_at": _date_value(_aware(t.next_run_at)),
+            "policy": policies_by_task.get(t.id) or view(None),
             "kind": "续火花表情" if t.message_kind == "douyin_sticker" else "文字消息",
             "message": t.message_template,
             "enabled": t.enabled,
@@ -259,6 +263,7 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             local_now = now.astimezone(shanghai)
             today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
             today_criteria = (
+                delivery_result(),
                 SparkTask.owner_user_id == user.id,
                 TaskRun.scheduled_for >= today_start,
                 TaskRun.scheduled_for < today_start + timedelta(days=1),
@@ -296,7 +301,7 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                     "stage": RUN_STAGE_LABELS.get(event.stage, event.stage),
                     "occurred_at": shanghai_time(event.occurred_at),
                     "detail": event.detail,
-                } for event in bootstrap_events.get(run.id, [])]
+                } for event in bootstrap_events.get(run.id, []) if event.event != 'diagnostic']
             # Group the 365 displayed Shanghai calendar days in the database.
             # SQLite stores UTC datetimes without their timezone suffix, so
             # adding eight hours before extracting the date gives the same
@@ -608,7 +613,7 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                      "max_tasks": row.max_tasks,
                      "task_limit_label": row.task_limit_label,
                      "account_health_status": row.account_health_status, "account_health_label": row.account_health_label,
-                     "today_success": row.today_success_count, "today_failed": row.today_failed_count,
+                     "today_success": row.today_success_count, "today_failed": row.today_failed_count, "today_unconfirmed": row.today_unconfirmed_count,
                      "enabled_task_count": row.enabled_task_count, "task_overage": row.task_overage,
                      "over_limit_task_count": row.task_overage, "pending_subscription": row.pending_subscription,
                      "pending_plan": row.pending_subscription}
@@ -885,6 +890,7 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             counts = Counter()
             totals = Counter()
             failures = Counter()
+            unconfirmed = Counter()
             skipped = Counter()
             # Aggregate in SQL instead of materialising up to 20,000 runs in
             # the web process.  The result is bounded by days * statuses and
@@ -895,7 +901,7 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                 run_day = func.date(func.timezone("Asia/Shanghai", TaskRun.scheduled_for))
             run_rows = db.execute(
                 select(run_day.label("run_day"), TaskRun.status, func.count(TaskRun.id))
-                .where(
+                .where(delivery_result(),
                     TaskRun.scheduled_for >= start,
                     TaskRun.scheduled_for <= now,
                 )
@@ -906,13 +912,16 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                 totals[day] += int(total or 0)
                 if run_status == "success":
                     counts[day] += int(total or 0)
-                elif run_status in {"failed", "submitted_unconfirmed"}:
+                elif run_status == "submitted_unconfirmed":
+                    unconfirmed[day] += int(total or 0)
+                elif run_status == "failed":
                     failures[day] += int(total or 0)
                 elif run_status == "skipped":
                     skipped[day] += int(total or 0)
             trend = [{"date": (local_today - timedelta(days=offset)).isoformat(),
                 "total": totals[(local_today - timedelta(days=offset)).isoformat()],
                 "success": counts[(local_today - timedelta(days=offset)).isoformat()],
+                "unconfirmed": unconfirmed[(local_today - timedelta(days=offset)).isoformat()],
                 "failed": failures[(local_today - timedelta(days=offset)).isoformat()],
                 "skipped": skipped[(local_today - timedelta(days=offset)).isoformat()]} for offset in range(days - 1, -1, -1)]
             account_rows = db.execute(
@@ -926,10 +935,11 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             account_alerts = [{"id": account.id, "name": account.display_name, "owner_id": account.owner_user_id, "owner": owner_username or "—",
                 "state": account.validation_state, "label": alert_health.get(account.id, {}).get("label", "需要复核")} for account, owner_username in account_rows]
             failures = db.execute(select(TaskRun, SparkTask, User).join(SparkTask, SparkTask.id == TaskRun.task_id)
-                .join(User, User.id == SparkTask.owner_user_id).where(TaskRun.status.in_(["failed", "submitted_unconfirmed"]), TaskRun.scheduled_for >= now - timedelta(days=7))
+                .join(User, User.id == SparkTask.owner_user_id).where(delivery_result(), TaskRun.status.in_(["failed", "submitted_unconfirmed"]), TaskRun.scheduled_for >= now - timedelta(days=7))
                 .order_by(TaskRun.scheduled_for.desc()).limit(20)).all()
             expiring = overview_expiring_users(db, limit=20)
-            return {"days": days, "trend": trend, "alerts": {"accounts": account_alerts,
+            from spark_console.delivery_health import summary
+            return {"days": days, "trend": trend, "quality": summary(db, now, detailed=True), "alerts": {"accounts": account_alerts,
                 "expiring": [{"id": row.id, "username": row.username, "valid_until": _date_value(row.valid_until), "days_remaining": row.days_remaining} for row in expiring],
                 "failed_runs": [{"id": run.id, "task_id": task.id, "name": task.target_name, "username": user.username,
                     "status": run.status, "error": run.error_summary, "time": shanghai_time(run.scheduled_for)} for run, task, user in failures]}}

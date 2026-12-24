@@ -4,7 +4,28 @@
 
 ## 只读站外健康检查
 
-`python scripts/check_availability.py` 检查公网 `dyfire.cn` 的就绪、版本和执行服务健康。部署并验收后设置仓库变量 `DYFIRE_MONITOR_ENABLED=true`，GitHub Actions 每 15 分钟执行，失败由 GitHub 自带通知报告；手动 dispatch 可用于首次验收。`/health/execution` 只公开 ready/degraded，内部核对所有已配置 Worker 分片、Auth 心跳和监控采样；不公开客户或主机详情。它检查经过香港桥接的整条链路，不能独自区分香港网络和成都网络故障。
+`python scripts/check_availability.py` 依次读取公网 `dyfire.cn` 的 `/health/ready`、`/health/execution`、`/health/delivery` 和 `/api/version`。这些请求经过香港桥接，不触发发送。上线新端点后再启用定时检查。设置仓库变量 `DYFIRE_MONITOR_ENABLED=true` 可使用 GitHub Actions 的 15 分钟计划，实际开始时间会受队列影响。
+
+也可以在独立的 Linux 监控主机上安装五分钟检查。只需 Python 3、系统证书和 systemd。服务使用临时用户，无需复制生产配置。先从项目根目录执行以下命令。
+
+```sh
+sudo install -D -m 0644 scripts/check_availability.py /opt/dyfire-monitor/check_availability.py
+sudo install -m 0644 deploy/dyfire-availability.service deploy/dyfire-availability.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start dyfire-availability.service
+sudo journalctl -u dyfire-availability.service -n 25
+sudo systemctl enable --now dyfire-availability.timer
+```
+
+失败时退出码为 1，详情写入系统日志。需要站外即时告警时，应将服务失败事件接入已有告警渠道。停用时运行 `sudo systemctl disable --now dyfire-availability.timer`。
+
+## 发布与验收
+
+- 在已审查的干净主分支检出中先提交相应的 `docs/release-X.Y.Z.md`。本机运行 `python -m scripts.publish patch` 只预览。确认发布后才用 `python -m scripts.publish patch --execute`，它会更新版本、推送主分支、等待确切提交通过构建和清单签名验证，再推送标签并等待正式 Release，最后由本机同步至 CNB。不会登录生产服务器。需要支持 `gh attestation verify --source-digest` 的 GitHub CLI。
+- 中途失败先确认已提交的版本和远端标签。版本已更新时用 `current` 继续，避免多加一个补丁版本。旧版无签名的候选清单不适用。仅需补同步已发布版本时，先核实最新 Release，再按已有 CNB 流程操作。
+- 运行环境维护单独进行。用 `python -m scripts.runtime_review RUN_ID` 核对成功的主分支构建和输入指纹。加 `--apply` 才更新本地锁文件，仍需重新验证和审查。
+- 完整升级后核实当前运行版本和服务摘要，查看四个公网检查结果。发送质量按计划时间计算，忽略最近 5 分钟。近 24 小时至少 5 条，待核实至少 3 条且占四分之一以上，或失败占一半以上时告警。当前版本最近 5 条中至少 3 条未取得确认也会告警。样本不足时健康端点不触发告警，管理员面板显示观察进度。
+- 只核对自然到期的结果。若新版异常集中，暂停扩大使用范围，保留本次数据库与在途任务记录，核实前一版本兼容性后按更新器回滚流程恢复应用。不要把升级前的数据库覆盖到已有新发送记录的库上。
 
 ## 浏览器回收测量
 

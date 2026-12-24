@@ -367,3 +367,76 @@ def test_retry_wait_backs_off_two_then_five_minutes():
     from spark_console.health_retry import retry_wait
     assert retry_wait(1) == timedelta(minutes=3)
     assert retry_wait(2) == timedelta(minutes=8)
+
+
+def test_personal_deadline_survives_superseded_retries(case):
+    from spark_console.models import TaskSchedulePolicy
+    from spark_console.health_retry import original_schedule
+    from spark_console.scheduler import finish_run
+
+    now, _, engine, _, tid = case
+    first_retry = now + timedelta(minutes=2)
+    second_retry = now + timedelta(minutes=4)
+    with Session(engine) as db:
+        db.add(TaskSchedulePolicy(task_id=tid, window_minutes=5))
+        task = db.get(SparkTask, tid)
+        task.next_run_at = first_retry
+        db.add(TaskRun(task_id=tid, scheduled_for=now, status="retrying",
+                       retry_after=first_retry, attempt=1))
+        db.commit()
+    with Session(engine) as db:
+        run = claim_next_due_task(db, first_retry, "test")
+        assert run.attempt == 2
+        db.commit()
+    with Session(engine) as db:
+        assert claim_next_due_task(db, first_retry, "other") is None
+        run = db.scalar(select(TaskRun).where(TaskRun.attempt == 2))
+        assert original_schedule(db, run) == now
+        finish_run(run, "retrying", "preparing", first_retry, retry_after=second_retry)
+        db.get(SparkTask, tid).next_run_at = second_retry
+        db.commit()
+    executor = Executor(fail=False)
+    result = attempt(case, executor, 310)
+    assert result.status == "skipped" and result.error_code == "personal_window"
+    assert executor.calls == 0
+
+
+def test_health_recovery_respects_personal_deadline(case):
+    from spark_console.models import TaskSchedulePolicy
+    with Session(case[2]) as db:
+        db.add(TaskSchedulePolicy(task_id=case[4], window_minutes=4))
+        db.commit()
+    first = attempt(case, Executor())
+    assert first.status == "retrying"
+    recover(case)
+    executor = Executor(fail=False)
+    assert attempt(case, executor, 270) is None
+    assert executor.calls == 0
+    with Session(case[2]) as db:
+        result = db.get(TaskRun, first.id)
+        assert result.status == "skipped" and result.error_code == "personal_window"
+
+
+def test_pause_covers_both_sides_of_local_midnight():
+    from spark_console.models import TaskSchedulePolicy
+    from spark_console.services.schedule_policy import blocked
+    before = datetime(2026, 9, 15, 15, 59, tzinfo=timezone.utc)
+    for day in ("2026-09-15", "2026-09-16"):
+        policy = TaskSchedulePolicy(pause_start=day, pause_end=day)
+        assert blocked(policy, before, before + timedelta(minutes=2))[0] == "calendar_pause"
+
+
+def test_existing_sqlite_upgrades_keep_original_task(case):
+    from spark_console.models import TaskRetryOrigin, TaskSchedulePolicy
+    from sqlalchemy import inspect
+    _, _, engine, _, tid = case
+    # Only the fixture's isolated database is used for this upgrade exercise.
+    with engine.begin() as db:
+        TaskSchedulePolicy.__table__.drop(db)
+        TaskRetryOrigin.__table__.drop(db)
+    create_schema(engine)
+    create_schema(engine)
+    assert {"task_schedule_policies", "task_retry_origins"} <= set(inspect(engine).get_table_names())
+    with Session(engine) as db:
+        assert db.get(SparkTask, tid).enabled
+        assert db.get(TaskSchedulePolicy, tid) is None

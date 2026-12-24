@@ -91,3 +91,54 @@ def test_real_chromium_receipts_match_rendered_rows_only():
             finally:
                 await browser.close()
     asyncio.run(exercise())
+
+def test_sticker_virtual_list_and_duplicate_nodes():
+    async def exercise():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).exists():
+                pytest.skip("local Chromium unavailable")
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                async def render(markup):
+                    await page.evaluate("html => document.querySelector('main').innerHTML = html", markup)
+                await page.set_content('<main id="sub-app"></main>')
+                old = '<div class="outgoing" data-message-id="10"><img alt="续火花"></div>'
+                new = '<div class="outgoing" data-message-id="11"><img alt="续火花"></div>'
+                await render(old)
+                args = {'baseline': await page.evaluate(_SNAPSHOT_SCRIPT)}
+                for html in (old + old, new, new + old, old + new + new.replace('11','12'),
+                             old + new.replace('outgoing','incoming'), old + new.replace('outgoing','outgoing failed') + new,
+                             old + new.replace('outgoing','outgoing sending') + new,
+                             old + new.replace('续火花','风景照片').replace('class=', 'data-message-type="image" class=')):
+                    await render(html)
+                    assert not await page.evaluate(_WAIT_SCRIPT, args), html
+                for status in ('pending', 'failed'):
+                    await render(old + new + new.replace('class=', f'data-status="{status}" class='))
+                    assert not await message_present(page, '11')
+                await render(old + new + new)
+                assert (await page.evaluate(_WAIT_SCRIPT, args))['messageId']=='11'
+                await render(old + '<div data-e2e="msg-item" class="outgoing"><img aria-label="续火花"></div>')
+                assert (await page.evaluate(_WAIT_SCRIPT,args))['messageId'] is None
+                await render(old + '<div data-message-id="12"><img style="float:right;width:24px;height:24px" alt="续火花"></div>')
+                assert (await page.evaluate(_WAIT_SCRIPT,args))['messageId']=='12'
+                assert await message_present(page, '12')
+                anonymous = '<div class="outgoing"><img alt="续火花"></div>'
+                await render(old + anonymous)
+                snapshot = {'baseline': await page.evaluate(_SNAPSHOT_SCRIPT)}
+                await page.evaluate('html => document.querySelector("main").insertAdjacentHTML("afterbegin",html)', anonymous)
+                assert not await page.evaluate(_WAIT_SCRIPT, snapshot)
+                await page.evaluate('html => document.querySelector("main").insertAdjacentHTML("beforeend",html)', anonymous)
+                assert (await page.evaluate(_WAIT_SCRIPT, snapshot))['messageId'] is None
+                await render(old + anonymous + anonymous)
+                assert not await page.evaluate(_WAIT_SCRIPT, snapshot)
+                await render(old)
+                tracked = {'baseline': await page.evaluate(_SNAPSHOT_SCRIPT), 'token':'test'}
+                row = '<div class="outgoing" data-client-message-id="a" data-status="sending"><img alt="续火花"></div>'
+                await render(old+row)
+                assert not await page.evaluate(_WAIT_SCRIPT,tracked)
+                await render(row.replace('sending','sent').replace('class=', 'data-message-id="14" class='))
+                assert (await page.evaluate(_WAIT_SCRIPT,tracked))['messageId']=='14'
+            finally:
+                await browser.close()
+    asyncio.run(exercise())

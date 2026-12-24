@@ -332,6 +332,14 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
                 raise HTTPException(503, "Redis 依赖暂时不可用") from error
         return {"status": "ready"}
 
+    @app.get('/health/delivery')
+    def delivery_quality():
+        from spark_console.delivery_health import summary
+        with session_scope(engine) as db:
+            status = summary(db)['status']
+        return JSONResponse({'status': status}, status_code=200 if status == 'ready' else 503,
+                            headers={'Cache-Control': 'no-store'})
+
     @app.get('/health/execution')
     def execution_health():
         """Public boolean for an external monitor; no customer or host details."""

@@ -50,6 +50,10 @@ MISS_ERROR_CODES = {
 def run_view_status(run) -> dict[str, str]:
     status = str(getattr(run, "status", "") or "")
     error_code = str(getattr(run, "error_code", "") or "")
+    if status == "skipped" and error_code == "calendar_pause":
+        return {"label":"按日期暂停", "tone":"neutral", "kind":"skipped"}
+    if status == "skipped" and error_code == "personal_window":
+        return {"label":"超过发送窗口", "tone":"neutral", "kind":"skipped"}
     if status == "skipped" and error_code == "user_skipped":
         return {"label": "已手动跳过", "tone": "neutral", "kind": "skipped"}
     if status == "success":
@@ -79,6 +83,8 @@ def run_view_status(run) -> dict[str, str]:
 
 def run_guidance(run) -> dict[str, str] | None:
     code = str(getattr(run, "error_code", "") or "")
+    if code in ("personal_window","calendar_pause"):
+        return {"text":"本次按发送安排跳过，不会补发。", "action":"none"}
     if code == "user_skipped":
         return {"text": "这次计划已跳过，之后仍按任务的每日时间执行。", "action": "none"}
     from spark_console.health_retry import WINDOW

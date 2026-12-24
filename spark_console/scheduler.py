@@ -399,6 +399,9 @@ def claim_next_due_task(
     except IntegrityError:
         session.rollback()
         return None
+    if previous_retry:
+        from spark_console.health_retry import inherit_schedule
+        inherit_schedule(session, run, previous_retry)
     return run
 
 

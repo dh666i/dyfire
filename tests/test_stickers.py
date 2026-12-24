@@ -26,7 +26,8 @@ class _Locator:
         return self.visible
 
     async def click(self, **_kwargs):
-        self.clicks += 1
+        if not _kwargs.get("trial"):
+            self.clicks += 1
         if self.click_error:
             raise self.click_error
 
@@ -129,7 +130,35 @@ class NativeStickerSendTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(caught.exception.submitted)
         self.assertEqual([], checkpoint)
-        self.assertEqual(1, page.item.clicks)
+        self.assertEqual(0, page.item.clicks)
+
+    async def test_uncertain_click_after_checkpoint_is_not_retryable(self):
+        from core.stickers import NativeStickerSubmissionError
+        page = _Page()
+        order = []
+
+        async def dispatched(**kwargs):
+            if kwargs.get('trial'):
+                order.append('ready')
+                return
+            order.append('click')
+            raise TimeoutError('response lost')
+
+        page.item.click = dispatched
+        with self.assertRaises(NativeStickerSubmissionError) as caught:
+            await send_douyin_sticker(page, on_submitted=lambda:order.append('checkpoint'))
+        self.assertTrue(caught.exception.submitted)
+        self.assertEqual(order, ['ready','checkpoint','click'])
+        self.assertEqual(page.editor.pressed, [])
+
+    async def test_failed_checkpoint_prevents_sticker_selection(self):
+        page = _Page()
+        def denied():
+            raise RuntimeError("lease lost")
+        with self.assertRaises(NativeStickerPreparationError):
+            await send_douyin_sticker(page, on_submitted=denied)
+        self.assertEqual(page.item.clicks, 0)
+        self.assertEqual(page.editor.pressed, [])
 
     async def test_checkpoint_is_before_keyboard_send_and_confirmation_is_returned(self):
         page = _Page()

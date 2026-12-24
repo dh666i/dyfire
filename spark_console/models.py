@@ -786,3 +786,19 @@ class TaskProbe(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class TaskSchedulePolicy(Base):
+    """Optional constraints kept separate so old tasks retain their defaults."""
+    __tablename__ = 'task_schedule_policies'
+    task_id: Mapped[str] = mapped_column(ForeignKey("spark_tasks.id", ondelete="CASCADE"), primary_key=True)
+    pause_start: Mapped[str | None] = mapped_column(String(10))
+    pause_end: Mapped[str | None] = mapped_column(String(10))
+    window_minutes: Mapped[int | None] = mapped_column(Integer)
+    preflight: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    checked_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TaskRetryOrigin(Base):
+    """Keep the initial due time even after previous attempts are closed."""
+    __tablename__ = "task_retry_origins"
+    run_id: Mapped[str] = mapped_column(ForeignKey("task_runs.id", ondelete="CASCADE"), primary_key=True)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

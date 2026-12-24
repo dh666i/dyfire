@@ -24,6 +24,28 @@ def build_product_router(engine,auth,page):
             user,record=auth.current(request,db)
             return {'csrf':record.csrf_token,'items':entries(db,user.id)}
 
+    @router.get('/api/attention/device')
+    def device_attention(request:Request):
+        from spark_console.models import NotificationPolicy
+        from spark_console.web.inbox import entries
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from fastapi.responses import JSONResponse
+        with session_scope(engine) as db:
+            user,_=auth.current(request,db)
+            policy=db.get(NotificationPolicy,user.id)
+            ids=[]
+            if policy and policy.events:
+                hour=datetime.now(ZoneInfo('Asia/Shanghai')).hour
+                start,end=policy.quiet_start,policy.quiet_end
+                quiet=(start<=hour<end if start<end else hour>=start or hour<end)
+                if not (policy.quiet_enabled and quiet):
+                    categories=set(policy.events.split(','))
+                    ids=[row['id'] for row in entries(db,user.id)
+                         if not row['read'] and row.get('category') in categories][:100]
+            return JSONResponse({'owner':user.id,'items':ids,
+                'minutes':policy.interval_minutes if policy else 60},headers={'Cache-Control':'no-store'})
+
     @router.post('/api/attention/read')
     async def read_attention_json(request:Request):
         from spark_console.web.inbox import entries

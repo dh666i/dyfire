@@ -11,8 +11,9 @@ export function deliverySeries(trend) {
   for(const item of Array.isArray(trend)?trend:[]) {
     if(!item||dayTime(item.date)===null)continue;
     const total=count(item.total),success=count(item.success),failed=count(item.failed),skipped=count(item.skipped);
-    const known=[total,success,failed,skipped].every(value=>value!==null)&&success+failed+skipped<=total;
-    days.set(item.date,{date:item.date,total,success,failed,skipped,other:known?total-success-failed-skipped:null,known});
+    const unconfirmed=Object.hasOwn(item,'unconfirmed')?count(item.unconfirmed):0;
+    const known=[total,success,failed,skipped,unconfirmed].every(value=>value!==null)&&success+failed+skipped+unconfirmed<=total;
+    days.set(item.date,{date:item.date,total,success,failed,skipped,unconfirmed,other:known?total-success-failed-skipped-unconfirmed:null,known});
   }
   const rows=[...days.values()].sort((a,b)=>a.date.localeCompare(b.date));
   if(!rows.length)return {days:[],maximum:0,total:0,knownDays:0,missingDays:0,other:0};
@@ -44,5 +45,5 @@ export function deliveryKeyIndex(length,current,key) {
 
 export function deliveryDescription(day) {
   if(!day)return '';
-  return day.known?`${deliveryDate(day.date)}，共 ${day.total} 次，已发出 ${day.success} 次，失败或待核实 ${day.failed} 次，已跳过 ${day.skipped} 次${day.other?`，其他状态 ${day.other} 次`:''}`:`${deliveryDate(day.date)}，尚未收到完整统计`;
+  return day.known?`${deliveryDate(day.date)}，共 ${day.total} 次，已发出 ${day.success} 次，失败 ${day.failed} 次，待核实 ${day.unconfirmed} 次，已跳过 ${day.skipped} 次${day.other?`，其他状态 ${day.other} 次`:''}`:`${deliveryDate(day.date)}，尚未收到完整统计`;
 }

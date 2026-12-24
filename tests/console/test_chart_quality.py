@@ -48,9 +48,9 @@ def _trend(days=7, *, zero=False, gap=True):
         if zero or index == 0:
             counts = {'total': 0, 'success': 0, 'failed': 0, 'skipped': 0}
         elif index == days - 1:
-            # failed includes an ordinary failure and an unconfirmed result.
+            # One failure and one unconfirmed result occupy distinct categories.
             # total also contains a running record, shown as "other".
-            counts = {'total': 7, 'success': 3, 'failed': 2, 'skipped': 1}
+            counts = {'total': 7, 'success': 3, 'failed': 1, 'unconfirmed': 1, 'skipped': 1}
         else:
             counts = {'total': 3, 'success': 2, 'failed': 1, 'skipped': 0}
         rows.append({'date': day.isoformat(), **counts})
@@ -212,13 +212,13 @@ def test_delivery_chart_7_and_30_days_gap_tooltip_theme_and_touch(browser_site, 
         expect(chart.locator('.delivery-day')).to_have_count(7)
         expect(chart.locator('.delivery-day.is-missing')).to_have_count(1)
         expect(chart.locator('.delivery-chart-caption')).to_contain_text('11月4日 — 11月10日')
-        expect(chart.locator('.delivery-legend')).to_contain_text('失败 / 待核实')
+        expect(chart.locator('.delivery-legend')).to_contain_text('待核实')
         expect(chart.locator('.delivery-legend')).to_contain_text('其他状态')
         slider.focus()
         slider.press('Home')
-        expect(slider).to_have_attribute('aria-valuetext', '11月4日，共 0 次，已发出 0 次，失败或待核实 0 次，已跳过 0 次')
+        expect(slider).to_have_attribute('aria-valuetext', '11月4日，共 0 次，已发出 0 次，失败 0 次，待核实 0 次，已跳过 0 次')
         slider.press('End')
-        expect(slider).to_have_attribute('aria-valuetext', '11月10日，共 7 次，已发出 3 次，失败或待核实 2 次，已跳过 1 次，其他状态 1 次')
+        expect(slider).to_have_attribute('aria-valuetext', '11月10日，共 7 次，已发出 3 次，失败 1 次，待核实 1 次，已跳过 1 次，其他状态 1 次')
         slider.press('Escape')
         expect(chart.locator('.delivery-tooltip')).to_have_count(0)
         slider.scroll_into_view_if_needed()
@@ -249,7 +249,7 @@ def test_delivery_chart_7_and_30_days_gap_tooltip_theme_and_touch(browser_site, 
         slider.focus()
         slider.press('End')
         expect(chart.locator('.delivery-tooltip')).to_contain_text('共 7 次执行')
-        expect(chart.locator('.delivery-tooltip')).to_contain_text('失败 / 待核实')
+        expect(chart.locator('.delivery-tooltip')).to_contain_text('待核实')
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
         _assert_chart_accessibility(page, '.delivery-trend')
         _capture(chart, f'delivery-30-{theme}-{width}')

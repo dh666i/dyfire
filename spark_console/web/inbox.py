@@ -4,6 +4,7 @@ from urllib.parse import quote
 from datetime import datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import select,func,or_,and_
+from spark_console.delivery_health import delivery_result
 from spark_console.models import AuditEvent,DouyinAccount,DouyinContactIdentity,DouyinStreakMilestone,SparkTask,TaskRun,UserSubscription
 
 INBOX_ACCOUNT_LIMIT = 100
@@ -13,7 +14,19 @@ def entries(db,user_id):
     since=datetime.now(timezone.utc)-timedelta(days=7)
     result=[]
     def add(key,title,detail,url,at,tone='warning',priority=3):
-        result.append(dict(id=hashlib.sha256(key.encode()).hexdigest()[:36],title=title,detail=detail,url=url,at=at,tone=tone,priority=priority))
+        category = {'account':'account_alert', 'recovered':'account_recovered', 'expiry':'expiry',
+                    'delivery-quality':'account_alert', 'run':'task_failed' if tone!='success' else None}.get(key.split(':',1)[0])
+        result.append(dict(category=category, id=hashlib.sha256(key.encode()).hexdigest()[:36],title=title,detail=detail,url=url,at=at,tone=tone,priority=priority))
+    from spark_console.models import User, TaskRunEvent
+    if db.scalar(select(User.role).where(User.id == user_id)) == 'admin':
+        from spark_console.delivery_health import summary
+        quality = summary(db)
+        if quality['status'] == 'degraded':
+            stamp = datetime.now(timezone.utc).astimezone(ZoneInfo('Asia/Shanghai')).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            add('delivery-quality:'+stamp.date().isoformat(), '发送质量异常',
+                f"近 24 小时有 {quality['unconfirmed']} 条待核实，{quality['failed']} 条明确失败。请查看业务概览。",
+                '/admin/overview', stamp.astimezone(timezone.utc), priority=0)
     accounts=db.scalars(select(DouyinAccount).where(
         DouyinAccount.owner_user_id==user_id,
         DouyinAccount.validation_state.in_(('temporary','verification','invalid')),
@@ -44,12 +57,18 @@ def entries(db,user_id):
             e=recovered[a.id];add('recovered:'+str(e.id),a.display_name+' · 已恢复','账号已恢复正常，后续计划继续执行，不补发历史消息。','/accounts#account-'+quote(a.id,safe=''),e.created_at,'success',priority=4)
     rows=db.execute(select(TaskRun,SparkTask,DouyinAccount.display_name).select_from(TaskRun)
         .join(SparkTask,SparkTask.id==TaskRun.task_id).outerjoin(DouyinAccount,DouyinAccount.id==SparkTask.douyin_account_id)
-        .where(SparkTask.owner_user_id==user_id,TaskRun.scheduled_for>=since,
+        .where(delivery_result(), SparkTask.owner_user_id==user_id,TaskRun.scheduled_for>=since,
                or_(TaskRun.status.in_(['failed','submitted_unconfirmed']),
                    and_(TaskRun.status=='success',TaskRun.stage=='reconciled')))
         .order_by(TaskRun.scheduled_for.desc(),TaskRun.id.desc()).limit(500)).all()
+    pending_ids = [run.id for run, _, _ in rows if run.status == 'submitted_unconfirmed']
+    latest = dict(db.execute(select(TaskRunEvent.run_id, TaskRunEvent.event)
+        .where(TaskRunEvent.run_id.in_(pending_ids), TaskRunEvent.event.in_(('owner_checked','owner_unchecked')))
+        .order_by(TaskRunEvent.sequence)).all()) if pending_ids else {}
     groups={}
     for run,task,account_name in rows:
+        if latest.get(run.id) == 'owner_checked':
+            continue
         key=(task.id,run.status)
         if key not in groups:groups[key]=[run,task,account_name,0]
         groups[key][3]+=1

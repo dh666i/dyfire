@@ -327,6 +327,21 @@ def streak_history(db, actor, *, account_id, sec_uid, offset=0, limit=30):
     items = [{"id": row.id, "kind": row.kind, **{name: getattr(row, name) for name in OBSERVATION_FIELDS},
               "platform_text": row.platform_text, "source": row.source, "observed_at": _iso(row.observed_at),
               "recorded_at": _iso(row.recorded_at)} for row in rows]
-    return {"current": current, "milestones": current["milestones"], "items": items,
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo("Asia/Shanghai")
+    today = utc_now().astimezone(zone).date()
+    start_day = today - timedelta(days=27)
+    selected = {}
+    for observation in db.scalars(query.where(DouyinStreakObservation.observed_at >=
+            datetime.combine(start_day, datetime.min.time(), zone).astimezone(timezone.utc))
+            .order_by(DouyinStreakObservation.observed_at.desc(), DouyinStreakObservation.id.desc())):
+        day = _aware(observation.observed_at).astimezone(zone).date().isoformat()
+        selected.setdefault(day, {"state":observation.state, "days":observation.days, "observed_at":_iso(observation.observed_at)})
+    if current["observed_at"]:
+        day = datetime.fromisoformat(current["observed_at"]).astimezone(zone).date().isoformat()
+        selected[day] = {"state":current["state"], "days":current["days"], "observed_at":current["observed_at"]}
+    calendar = [{"date": day, **selected.get(day, {"state":"unknown","days":None})}
+                for day in ((start_day + timedelta(days=i)).isoformat() for i in range(28))]
+    return {"current": current, "milestones": current["milestones"], "items": items, "calendar":calendar,
             "total": total, "offset": offset, "limit": limit, "has_more": offset + len(items) < total,
             "next_offset": offset + len(items)}

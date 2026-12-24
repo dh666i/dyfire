@@ -43,6 +43,13 @@ class Enabled(BaseModel):
     enabled: bool
 
 
+class SchedulePolicy(BaseModel):
+    pause_start: date | None = None
+    pause_end: date | None = None
+    window_minutes: int | None = Field(default=None, ge=1, strict=True)
+    preflight: bool = Field(default=False, strict=True)
+
+
 class SkipOccurrence(BaseModel):
     scheduled_for: datetime
 
@@ -227,6 +234,23 @@ def build_studio_router(engine, auth, cipher):
                 raise HTTPException(409, str(error))
         return {'saved': True}
 
+    @router.put('/api/studio/tasks/{task_id}/policy')
+    def set_policy(task_id: str, payload: SchedulePolicy, request: Request):
+        from spark_console.services.schedule_policy import save
+        with session_scope(engine) as db:
+            if engine.dialect.name == 'sqlite':
+                db.execute(text('BEGIN IMMEDIATE'))
+            user, record = auth.current(request, db)
+            auth.csrf(record, request.headers.get('X-CSRF-Token', ''))
+            try:
+                return save(db, user, task_id, payload)
+            except NotFound as error:
+                raise HTTPException(404, str(error)) from error
+            except Conflict as error:
+                raise HTTPException(409, str(error)) from error
+            except ValidationError as error:
+                raise HTTPException(422, str(error)) from error
+
     @router.post('/api/studio/tasks/{task_id}/skip-next')
     def skip_next(task_id: str, payload: SkipOccurrence, request: Request):
         with session_scope(engine) as db:
@@ -310,15 +334,27 @@ def build_studio_router(engine, auth, cipher):
             rows=db.execute(select(TaskRun,SparkTask).join(SparkTask).where(*criteria).order_by(TaskRun.scheduled_for.desc(),TaskRun.id.desc()).offset((page-1)*12).limit(12)).all()
             attempts = attempts_for_runs(db, [run.id for run, _task in rows])
             events = events_for_runs(db, [run.id for run, _task in rows])
+            from spark_console.services.probes import _receipt_id
+            bindings = dict(db.execute(select(SparkTaskTargetIdentity.task_id,
+                SparkTaskTargetIdentity.sec_uid).where(SparkTaskTargetIdentity.task_id.in_(
+                    [task.id for run, task in rows if run.receipt_json]))).all())
+            def proof(run, task):
+                identifier = _receipt_id(run, task, bindings.get(task.id))
+                marked = next((event.event for event in reversed(events.get(run.id, []))
+                               if event.event in ('owner_checked','owner_unchecked')), None)
+                return {'can_reconcile': bool(identifier and run.status == 'submitted_unconfirmed'),
+                        'acknowledged': marked == 'owner_checked',
+                        'evidence': ('message_id' if identifier else 'page' if run.receipt_json else 'legacy')
+                                    if run.status == 'success' else None}
             def timeline_for(run):
                 return [{'sequence': event.sequence, 'event': event.event,
                     'stage': RUN_STAGE_LABELS.get(event.stage, event.stage),
                     'occurred_at': shanghai_time(event.occurred_at),
-                    'detail': event.detail} for event in events.get(run.id, [])]
+                    'detail': event.detail} for event in events.get(run.id, []) if event.event != 'diagnostic']
             return {'total':total,'page':page,'pages':pages,'items':[{'id':run.id,'taskId':task.id,'accountId':task.douyin_account_id,'name':task.target_name,
                 'time':shanghai_time(run.scheduled_for),'status':run.status,'label':run_view_status(run)['label'],
                 'stage':RUN_STAGE_LABELS.get(run.stage,run.stage),'guidance':run_guidance(run),
-                'reconciled':run.status=='success' and run.stage=='reconciled',
+                'reconciled':run.status=='success' and run.stage=='reconciled', **proof(run, task),
                 'retry_at':shanghai_time(run.retry_after) if run.status=='retrying' and run.retry_after else None,
                 'error':run.error_summary,'error_code':run.error_code,'support_id':support_id(run),'kind':'续火花表情' if task.message_kind=='douyin_sticker' else '文字消息',
                 'attempts':[{'number': attempt.number, 'status': attempt.status,

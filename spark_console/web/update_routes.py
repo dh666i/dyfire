@@ -82,6 +82,7 @@ def build_update_router(engine, auth):
                     'pull_progress',
                     'component_versions', 'component_update_available', 'web_update_available',
                     'web_update_allowed', 'web_update_reason', 'web_download_plan',
+                    'changed_services', 'recommended_action',
                 ):
                     if key in state:
                         result[key] = state[key]

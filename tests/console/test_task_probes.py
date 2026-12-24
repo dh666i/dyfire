@@ -262,3 +262,31 @@ def test_patrol_history_resumes_exact_round_across_sessions(fixture, legacy):
         with pytest.raises(Conflict):probes.queue_account_patrol(db,user,account_id,cursor=initial['next_cursor'],patrol_id=initial['patrol_id'])
         probes.queue_account_patrol(db,user,account_id)
         assert probes.patrol_history(db,user,account_id)['items']==[]
+
+
+def test_deferred_receipt_runs_once_and_never_sends(fixture, monkeypatch):
+    engine, cipher, (_, account_id, task_id) = fixture
+    now = utc_now()
+    with session_scope(engine) as db:
+        run = TaskRun(task_id=task_id, scheduled_for=now, status='submitted_unconfirmed', submitted_at=now)
+        db.add(run)
+        db.flush()
+        run_id=run.id
+        run.receipt_json=json.dumps(dict(schema=2,run_id=run.id, task_id=task_id,account_id=account_id,
+            message_id="original",target_uid="stable-friend",observed_at=now.isoformat()))
+        task = db.get(SparkTask,task_id)
+        assert probes.queue_receipt_check(db,run,task,now)
+        assert not probes.queue_receipt_check(db,run,task,now)
+    calls=[]
+    async def reader(*args, **kwargs):
+        calls.append(kwargs['message_id'])
+        return {'delivery':'message_id_found','checks':{'identity':True,'stable_target':True}}
+    monkeypatch.setattr(probes,'utc_now',lambda:now)
+    assert not asyncio.run(probes.process(engine,cipher,reader))
+    monkeypatch.setattr(probes,'utc_now',lambda:now+timedelta(seconds=61))
+    assert asyncio.run(probes.process(engine,cipher,reader))
+    assert not asyncio.run(probes.process(engine,cipher,reader))
+    assert calls==['original']
+    with session_scope(engine) as db:
+        assert db.get(TaskRun,run_id).status=='success'
+        assert len(list(db.scalars(select(TaskRun))))==1

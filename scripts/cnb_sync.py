@@ -302,8 +302,10 @@ def publish_feed(release, directory):
         raise RuntimeError('CNB latest is not yet visible. Retry synchronization.')
 
 
-def main():
+def main(expected_tag=None):
     tag = gh_json('api', f'repos/{REPO}/releases/latest')['tag_name']
+    if expected_tag and tag != expected_tag:
+        raise ValueError('GitHub release changed before synchronization')
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
         raise ValueError('A stable GitHub release is required')
     subprocess.run(['git', 'fetch', '--no-tags', f'https://github.com/{REPO}.git',

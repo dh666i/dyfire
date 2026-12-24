@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from spark_console.delivery_health import delivery_result
 from spark_console.models import (
     AuditEvent,
     DouyinAccount,
@@ -65,6 +66,7 @@ class AdminUserRow:
     invalid_account_count: int = 0
     today_success_count: int = 0
     today_failed_count: int = 0
+    today_unconfirmed_count: int = 0
 
     @property
     def id(self) -> str:
@@ -393,6 +395,7 @@ def _to_user_rows(
             now=now,
             invalid_account_count=activity.get(user.id, {}).get("invalid_accounts", 0),
             today_success_count=activity.get(user.id, {}).get("today_success", 0),
+            today_unconfirmed_count=activity.get(user.id, {}).get("today_unconfirmed", 0),
             today_failed_count=activity.get(user.id, {}).get("today_failed", 0),
         )
         for user, subscription, account_count, task_count, enabled_task_count in rows
@@ -418,12 +421,14 @@ def _user_activity(db: Session, user_ids: list[str], now: datetime) -> dict[str,
     for owner_id, status, count in db.execute(
         select(SparkTask.owner_user_id, TaskRun.status, func.count(TaskRun.id))
         .join(SparkTask, SparkTask.id == TaskRun.task_id)
-        .where(SparkTask.owner_user_id.in_(user_ids), TaskRun.scheduled_for >= today)
+        .where(delivery_result(), SparkTask.owner_user_id.in_(user_ids), TaskRun.scheduled_for >= today, TaskRun.scheduled_for < today + timedelta(days=1))
         .group_by(SparkTask.owner_user_id, TaskRun.status)
     ):
         if status == "success":
             result[owner_id]["today_success"] = int(count or 0)
-        elif status in ("failed", "submitted_unconfirmed"):
+        elif status == "submitted_unconfirmed":
+            result[owner_id]["today_unconfirmed"] = int(count or 0)
+        elif status == "failed":
             result[owner_id]["today_failed"] += int(count or 0)
     return result
 
@@ -718,7 +723,7 @@ def admin_stats(db: Session) -> dict[str, int]:
     failed_runs = int(
         db.scalar(
             select(func.count(TaskRun.id)).where(
-                TaskRun.status == "failed", TaskRun.scheduled_for >= day_start
+                delivery_result(), TaskRun.status == "failed", TaskRun.scheduled_for >= day_start
             )
         )
         or 0

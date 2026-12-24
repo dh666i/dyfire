@@ -365,6 +365,9 @@ class DouyinExecutor:
                         )
                     except NativeStickerSubmissionError as error:
                         message_submitted = True
+                        observation = getattr(error, "observation", None)
+                        if observation:
+                            self._diagnostics[observation] = True
                         try:
                             refreshed_storage_state = await context.storage_state()
                         except Exception:
@@ -383,7 +386,7 @@ class DouyinExecutor:
                     delivery_confirmed = sticker_result.confirmed
                     receipt = {"source": "native_sticker", "reason": sticker_result.reason,
                                "message_id": sticker_result.message_id, "confirmed": delivery_confirmed}
-                    if on_receipt is not None and receipt["message_id"]:
+                    if on_receipt is not None and (receipt["message_id"] or delivery_confirmed):
                         value = on_receipt(receipt)
                         if isawaitable(value):
                             await value
@@ -520,7 +523,7 @@ class DouyinExecutor:
                 delivery_confirmed = True
                 receipt={'source':getattr(confirmation,'source','legacy'),'reason':getattr(confirmation,'reason','helper_confirmed'),
                          'message_id':getattr(confirmation,'message_id',None)}
-                if on_receipt is not None and receipt['message_id']:
+                if on_receipt is not None:
                     value=on_receipt(receipt)
                     if isawaitable(value):await value
                 return ExecutionResult(
@@ -532,14 +535,15 @@ class DouyinExecutor:
                 )
             finally:
                 from spark_console.execution_diagnostics import structural_evidence
-                if delivery_confirmed and on_authenticated is not None:
+                if message_submitted and on_authenticated is not None:
                     # Read the current window only. No extra navigation or lookup.
                     try:
                         self._contacts = tuple(asdict(item) for item in list(user_info.identities.values())[:100])
                         self._streaks = tuple(await asyncio.wait_for(read_streak_observations(page), 1.0))
                     except Exception as error:
                         logger.debug("optional directory refresh skipped type=%s", type(error).__name__)
-                self._diagnostics = await structural_evidence(page) if not delivery_confirmed else {}
+                if not delivery_confirmed:
+                    self._diagnostics.update(await structural_evidence(page))
                 # A reused page survives across scheduled tasks. Remove the
                 # per-run user-info listener or every task would keep parsing
                 # future responses, gradually slowing the session and mixing

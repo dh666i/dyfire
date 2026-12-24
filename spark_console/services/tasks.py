@@ -437,7 +437,7 @@ class TaskService:
         if run is None:
             raise NotFound("执行记录不存在")
         task = self.get_owned(owner_id, run.task_id)
-        if run.error_code == "user_skipped":
+        if run.error_code in ("user_skipped","calendar_pause","personal_window"):
             raise Conflict("这次计划已手动跳过，后续计划按原时间执行")
         if run.submitted_at is not None or run.status in (
             "success",

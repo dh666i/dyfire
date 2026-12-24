@@ -602,3 +602,155 @@ def test_first_run_date_changed_requires_reconfirmation_and_no_partial_tasks(sit
     assert rejected.status_code==409
     assert rejected.json()['detail']['code']=='schedule_changed'
     assert client.get('/api/studio').json()['tasks']==[]
+
+
+def test_delivery_health_and_owner_mark_are_separate(site):
+    from spark_console.models import SparkTask, TaskRun, TaskRunEvent, TaskProbe, utc_now
+    from spark_console.delivery_health import summary
+    client, (owned, foreign) = site
+    now = utc_now()
+    with session_scope(client.app.state.engine) as db:
+        assert summary(db, now)['status'] == 'ready'
+        run_ids = []
+        for account_id in (owned, foreign):
+            task = SparkTask(owner_user_id=db.get(DouyinAccount, account_id).owner_user_id,
+                 douyin_account_id=account_id, target_name='test', send_time='09:30', message_template='hi')
+            db.add(task)
+            db.flush()
+            for index in range(4):
+                run = TaskRun(task_id=task.id, scheduled_for=now-timedelta(minutes=index+10),
+                              status='submitted_unconfirmed', execution_version='v2')
+                db.add(run)
+            db.flush()
+            run_ids.append(run.id)
+        old = TaskRun(task_id=task.id, scheduled_for=now-timedelta(days=2),status='success', execution_version='v1')
+        db.add(old)
+        db.flush()
+        counts = summary(db, now, detailed=True)
+        assert counts['unconfirmed'] == 8 and counts['success'] == 0
+        assert counts['versions'][1]['success'] == 1 and counts['coverage']['linked'] == 0
+    public = client.get('/health/delivery')
+    assert public.status_code == 503 and public.json()['status'] == 'degraded'
+    assert set(public.json()) <= {'status', 'error_code', 'request_id'}
+    url = '/api/runs/'+run_ids[0]+'/acknowledge'
+    body = {'csrf_token':client.get('/api/studio').json()['csrf'], 'confirmed':True}
+    assert client.post(url,json={'confirmed':True}).status_code == 403
+    assert client.post(url.replace(run_ids[0],run_ids[1]),json=body).status_code == 404
+    assert client.post(url.replace('acknowledge','reconcile'),json=body).status_code == 409
+    for checked in (True, True, False):
+        body['confirmed'] = checked
+        assert client.post(url,json=body).status_code == 200
+        row = client.get('/api/studio/runs',params={'run_id':run_ids[0]}).json()['items'][0]
+        assert not row['can_reconcile'] and row['acknowledged'] == checked
+        assert row['status']=='submitted_unconfirmed'
+    with session_scope(client.app.state.engine) as db:
+        assert len(list(db.scalars(select(TaskRunEvent)))) == 2
+        assert not db.scalar(select(TaskProbe))
+        assert summary(db, now)['success'] == 0
+
+
+def test_personal_schedule_policy_and_readonly_preflight(site):
+    from spark_console.models import SparkTask, TaskRun, TaskProbe, TaskSchedulePolicy, utc_now
+    from spark_console.services.schedule_policy import blocked, enqueue_preflight
+    from zoneinfo import ZoneInfo
+    client, (owned, foreign) = site
+    now = utc_now()
+    local_day = (now+timedelta(minutes=15)).astimezone(ZoneInfo('Asia/Shanghai')).date()
+    headers = {'X-CSRF-Token':client.get('/api/studio').json()['csrf']}
+    with session_scope(client.app.state.engine) as db:
+        ids=[]
+        for account_id in (owned, foreign):
+            task = SparkTask(owner_user_id=db.get(DouyinAccount,account_id).owner_user_id,
+                douyin_account_id=account_id,target_name='buddy',send_time='09:30',
+                next_run_at=now+timedelta(minutes=15),message_template='hello')
+            db.add(task)
+            db.flush()
+            ids.append(task.id)
+    url = '/api/studio/tasks/'+ids[0]+'/policy'
+    values = dict(pause_start=str(local_day),pause_end=str(local_day),window_minutes=5,preflight=True)
+    assert client.put(url,json=values).status_code == 403
+    assert client.put(url.replace(ids[0],ids[1]),headers=headers,json=values).status_code == 404
+    for invalid in (dict(pause_start=str(local_day)),dict(window_minutes=99999),dict(window_minutes=0)):
+        assert client.put(url,headers=headers,json=invalid).status_code == 422
+    assert client.put(url,headers=headers,json=values).status_code == 200
+    with session_scope(client.app.state.engine) as db:
+        p=db.get(TaskSchedulePolicy,ids[0])
+        assert blocked(p, now+timedelta(minutes=15), now)[0]=='calendar_pause'
+        assert not blocked(p, now+timedelta(days=1,minutes=15), now)
+    assert not enqueue_preflight(client.app.state.engine,now)
+    assert client.put(url,headers=headers,json=dict(window_minutes=3,preflight=True)).status_code == 200
+    with session_scope(client.app.state.engine) as db:
+        p=db.get(TaskSchedulePolicy,ids[0])
+        assert blocked(p, now, now+timedelta(minutes=4))[0]=='personal_window'
+        assert not blocked(p, now, now+timedelta(minutes=3))
+    assert enqueue_preflight(client.app.state.engine,now)
+    assert not enqueue_preflight(client.app.state.engine,now)
+    with session_scope(client.app.state.engine) as db:
+        assert db.scalar(select(TaskProbe)).kind=='selfcheck'
+        assert not db.scalar(select(TaskRun))
+    assert client.get('/api/app/bootstrap').json()['tasks'][0]['policy']['preflight']
+
+
+def test_calendar_only_shows_observed_dates(site):
+    from spark_console.models import DouyinStreakSnapshot, utc_now
+    client, (owned, _) = site
+    with session_scope(client.app.state.engine) as db:
+        db.add(DouyinStreakSnapshot(account_id=owned,sec_uid="fixture",days=42,
+            state="active",source="chat",observed_at=utc_now()))
+    rows=client.get('/api/streaks/history', params={'account_id':owned,'sec_uid':'fixture'}).json()['calendar']
+    assert len(rows)==28 and rows[-1]['days']==42 and rows[-1]['observed_at']
+    assert all(row['state']=='unknown' and row['days'] is None for row in rows[:-1])
+
+
+def test_release_regression_surfaces_with_mostly_healthy_previous_version(site):
+    from spark_console.models import SparkTask, TaskRun, utc_now
+    from spark_console.delivery_health import summary
+    from spark_console.version import VERSION
+
+    client, (owned, _) = site
+    now = utc_now()
+    with session_scope(client.app.state.engine) as db:
+        task = SparkTask(owner_user_id=db.get(DouyinAccount, owned).owner_user_id,
+            douyin_account_id=owned, target_name='test', send_time='09:30', message_template='hi')
+        db.add(task)
+        db.flush()
+        for i in range(50):
+            db.add(TaskRun(task_id=task.id, scheduled_for=now-timedelta(minutes=60+i),
+                           status='success', execution_version='older'))
+        db.add(TaskRun(task_id=task.id, scheduled_for=now-timedelta(minutes=6),
+                       status='failed', error_code='retry_superseded', execution_version=VERSION))
+        db.flush()
+        assert summary(db,now,detailed=True)['release']['status']=='observing'
+        for i in range(5):
+            db.add(TaskRun(task_id=task.id, scheduled_for=now-timedelta(minutes=10+i),
+                status='success' if i<2 else 'submitted_unconfirmed', execution_version=VERSION))
+        db.flush()
+        stats=summary(db,now,detailed=True)
+        assert stats['failed']==0 and stats['sample']==55 and stats['status']=='degraded'
+        assert stats['release']==dict(version=VERSION,sample=5,success=2,status='degraded')
+    assert client.get('/health/delivery').status_code==503
+
+
+def test_device_notices_are_scoped_and_respect_quiet_hours(site):
+    from spark_console.models import NotificationPolicy
+    from zoneinfo import ZoneInfo
+    client,(owned,foreign)=site
+    path='/api/attention/device'
+    assert client.get(path).json()['items']==[]
+    with session_scope(client.app.state.engine) as db:
+        owner=db.get(DouyinAccount,owned).owner_user_id
+        db.get(DouyinAccount,foreign).validation_state='invalid'
+        db.add(NotificationPolicy(user_id=owner,events='account_alert'))
+    assert client.get(path).json()['items']==[]
+    with session_scope(client.app.state.engine) as db:
+        db.get(DouyinAccount,owned).validation_state='verification'
+    reply=client.get(path)
+    assert reply.headers['cache-control']=='no-store'
+    assert len(reply.json()['items'])==1 and 'Owned' not in reply.text
+    with session_scope(client.app.state.engine) as db:
+        policy=db.get(NotificationPolicy,owner)
+        hour=datetime.now(ZoneInfo('Asia/Shanghai')).hour
+        policy.quiet_enabled=True
+        policy.quiet_start=(hour-1)%24
+        policy.quiet_end=(hour+2)%24
+    assert client.get(path).json()['items']==[]

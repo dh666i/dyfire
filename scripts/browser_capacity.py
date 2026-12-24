@@ -13,6 +13,8 @@ from spark_console.executor import DouyinExecutor
 
 def browser_rss_kib():
     """Linux process RSS sum; shared pages are counted more than once."""
+    if not Path('/proc/self/status').exists():
+        return {'processes':None,'rss_sum_kib':None,'supported':False}
     total=0;count=0
     for entry in Path('/proc').glob('[0-9]*/status'):
         try:

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Dyfire public service every five minutes
+
+[Timer]
+OnBootSec=90s
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=15s
+Unit=dyfire-availability.service
+
+[Install]
+WantedBy=timers.target

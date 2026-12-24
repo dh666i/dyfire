@@ -2,7 +2,7 @@ import React,{useId,useMemo,useState} from 'react';
 import {deliverySeries,deliveryScale,deliveryDate,deliveryKeyIndex,deliveryDescription} from './delivery-trend.js';
 import './delivery-trend.css';
 
-const categories=[['success','已发出'],['failed','失败 / 待核实'],['skipped','已跳过']];
+const categories=[['success','已发出'],['failed','失败'],['unconfirmed','待核实'],['skipped','已跳过']];
 
 export default function DeliveryTrend({trend,loading=false,error=''}) {
   const data=useMemo(()=>deliverySeries(trend),[trend]);

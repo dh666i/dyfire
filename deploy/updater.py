@@ -892,9 +892,15 @@ def component_status(item, current, web_current):
                   == item.get('compatibility', LEGACY_COMPATIBILITY))
     # The daemon merges state across requests. Refresh the legacy API fields
     # alongside the component versions even when only one service was updated.
+    changed = [name for name in SERVICES if cnb.digest_of(images[name]) != cnb.digest_of(desired[name])]
+    recommendation = 'none'
+    if changed and version(item['version']) >= version(web_current['version']):
+        recommendation = 'install-web' if (compatible and changed == WEB_SERVICES
+            and version(item['version']) > version(web_current['version'])) else 'install'
     return dict(installed=current['version'], web_installed=web_current['version'],
+        changed_services=changed, recommended_action=recommendation,
         component_versions={'web': web_current['version'], 'browser': current['version']},
-        component_update_available=any(cnb.digest_of(images[name]) != cnb.digest_of(desired[name]) for name in SERVICES)
+        component_update_available=bool(changed)
             and version(item['version']) >= version(web_current['version']),
         web_update_available=version(item['version']) > version(web_current['version']),
         web_update_allowed=compatible,

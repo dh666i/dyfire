@@ -6,7 +6,7 @@ import urllib.request
 
 def check(base='https://dyfire.cn'):
     results=[]
-    for path in ('/health/ready','/health/execution','/api/version'):
+    for path in ('/health/ready','/health/execution','/health/delivery','/api/version'):
         ok=False;started=time.monotonic()
         for attempt in range(3):
             try:

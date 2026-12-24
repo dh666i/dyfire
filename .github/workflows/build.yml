@@ -93,6 +93,10 @@ jobs:
     name: Record verified release candidate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [quality, candidate]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -104,6 +108,10 @@ jobs:
           pattern: candidate-*
           path: .artifacts/components
       - run: python -m scripts.release_candidate assemble --directory .artifacts/components --output .artifacts/release-candidate/candidate.json
+      - name: Attest the verified pair of component digests
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: .artifacts/release-candidate/candidate.json
       - uses: actions/upload-artifact@v4
         with:
           name: release-candidate

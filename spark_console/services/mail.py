@@ -178,15 +178,24 @@ def collect(db,config,now,cipher):
                     (TaskRun.status == 'submitted_unconfirmed') |
                     ((TaskRun.status.in_(('failed', 'skipped'))) &
                      (TaskRun.finished_at <= now-timedelta(minutes=10)) &
-                     (TaskRun.error_code.is_(None) | TaskRun.error_code.not_in(('task_inactive','user_inactive','subscription_inactive','account_health_blocked','account_verification_required')))),
+                     (TaskRun.error_code.is_(None) | TaskRun.error_code.not_in(('task_inactive','user_inactive','subscription_inactive','account_health_blocked','account_verification_required','calendar_pause','personal_window','user_skipped','retry_superseded')))),
                 )
                 .order_by(TaskRun.scheduled_for.desc(), TaskRun.id.desc())
                 .limit(20)
             ).all()
             if failed:
+                from spark_console.models import TaskRunEvent
+                marks = dict(db.execute(select(TaskRunEvent.run_id,TaskRunEvent.event)
+                    .where(TaskRunEvent.run_id.in_([r.id for r,_ in failed]),
+                           TaskRunEvent.event.in_(('owner_checked','owner_unchecked')))
+                    .order_by(TaskRunEvent.sequence)).all())
+                failed = [(r,t) for r,t in failed if marks.get(r.id) != 'owner_checked']
+            if failed:
                 digest = hashlib.sha256('|'.join(sorted(run.id for run, _task in failed)).encode()).hexdigest()[:16]
                 names = '、'.join(dict.fromkeys(task.target_name for _run, task in failed))
-                summary = f'近 24 小时有 {len(failed)} 条任务需要关注：{names[:180]}。请打开执行记录查看诊断信息。'
+                pending = sum(run.status == 'submitted_unconfirmed' for run, _ in failed)
+                summary = (f'近 24 小时有 {len(failed)} 条任务需要关注，待核实 {pending} 条，'
+                           f'失败或跳过 {len(failed)-pending} 条。{names[:180]}。请查看执行记录，待核实请先核对聊天，避免重发。')
                 enqueue(db, config, 'task_failed', f'task_failed:{user.id}:{digest}', user, pref.email, summary,cipher)
         subscription=db.get(UserSubscription,user.id)
         if subscription and 'expiry' in config['events']:

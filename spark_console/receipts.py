@@ -25,9 +25,14 @@ async def message_present(page, raw):
       const evidence = (""" + ROW_EVIDENCE + """);
       const root = document.querySelector('#sub-app') || document.body;
       const selector = keys.map(key => '[' + key + ']').join(',');
-      return [...root.querySelectorAll(selector)].some(n => {
-        if (!keys.some(key => n.getAttribute(key) === id)) return false;
-        const row = evidence(n, root);
-        return row && row.id === id && !row.failed && !row.pending;
-      });
+      let found = false;
+      for (const n of root.querySelectorAll(selector)) {
+        if (!keys.some(key => n.getAttribute(key) === id)) continue;
+        const media = n.querySelector('img:not([class*="avatar" i]),video,canvas,[data-sticker],[data-emoji]');
+        const row = evidence(n, root, media || n);
+        if (!row) continue;
+        if (row.id !== id || row.failed || row.pending) return false;
+        found = true;
+      }
+      return found;
     }""", {"id": identifier, "keys": list(MESSAGE_ID_ATTRIBUTES)})

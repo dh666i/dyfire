@@ -3,7 +3,7 @@ from datetime import timedelta, timezone
 import os
 from sqlalchemy import or_, select, update
 from spark_console.models import (
-    TaskHealthRetry, TaskRun, SparkTask, DouyinAccount, User,
+    TaskHealthRetry, TaskRun, TaskRetryOrigin, SparkTask, DouyinAccount, User,
     AccountOperation, DouyinLoginSession,
 )
 from spark_console.worker_sharding import validate_shard
@@ -34,6 +34,10 @@ def aware(value):
 def invalid_reason(db, run, pending, now, *, require_valid=False):
     if run.submitted_at is not None or run.stage == "submitted":
         return "health_retry_submitted", "已进入发送步骤，不会自动重发"
+    from spark_console.services.schedule_policy import blocked_for_run
+    skip = blocked_for_run(db, run, now)
+    if skip:
+        return skip
     if aware(now) >= aware(pending.expires_at):
         return "health_retry_expired", f"超过原计划 {int(WINDOW.total_seconds() // 60)} 分钟恢复窗口，本次不再补发"
     if run.attempt > MAX_ATTEMPTS:
@@ -77,14 +81,24 @@ def keep_retrying_chat_flake(run, pending, now, reason):
 
 def original_schedule(db, run):
     origin = aware(run.scheduled_for)
-    for _ in range(MAX_ATTEMPTS):
+    for _ in range(FLAKE_ATTEMPT_CAP):
+        saved = db.get(TaskRetryOrigin, run.id) if run.id else None
+        if saved:
+            return aware(saved.scheduled_for)
         prior = db.scalar(select(TaskRun).where(TaskRun.task_id == run.task_id,
             TaskRun.status == "retrying", TaskRun.retry_after == origin,
             TaskRun.scheduled_for < origin).order_by(TaskRun.scheduled_for).limit(1))
         if prior is None:
             break
+        run = prior
         origin = aware(prior.scheduled_for)
     return origin
+
+
+def inherit_schedule(db, run, prior):
+    if prior is not None:
+        db.add(TaskRetryOrigin(run_id=run.id, scheduled_for=original_schedule(db, prior)))
+        db.flush()
 
 
 def queue(db, task, run, now, reason):
@@ -99,6 +113,8 @@ def queue(db, task, run, now, reason):
     invalid = invalid_reason(db, run, pending, now)
     if invalid or (run.attempt >= MAX_ATTEMPTS and not keep_retrying_chat_flake(run, pending, now, reason)):
         code, message = invalid or ("health_retry_exhausted", "已重试 2 次仍未通过登录检测，本次停止")
+        if code in ("calendar_pause", "personal_window"):
+            return finish_run(run, "skipped", "user_skip", now, code, message)
         return finish_run(run, "failed", "authenticating", now, code, message)
     delay = retry_wait(run.attempt)
     remaining = aware(pending.expires_at) - aware(now)
@@ -155,6 +171,9 @@ def claim(db, now, worker_id, *, shard=0, shards=1):
         invalid = invalid_reason(db, run, pending, now)
         if invalid or (run.attempt >= MAX_ATTEMPTS and not keep_retrying_chat_flake(run, pending, now, pending.last_reason)):
             code, message = invalid or ("health_retry_exhausted", "已达到最多 2 次重试，本次停止")
+            if code in ("calendar_pause", "personal_window"):
+                finish_run(run, "skipped", "user_skip", now, code, message)
+                continue
             status = "submitted_unconfirmed" if code == "health_retry_submitted" else ("skipped" if run.attempt == 0 else "failed")
             finish_run(run, status, "submitted" if status == "submitted_unconfirmed" else "authenticating", now, code, message)
             continue
@@ -215,6 +234,7 @@ def queue_waiting_task(db, task, now):
                   status="retrying", stage="authenticating", retry_after=now)
     db.add(run)
     db.flush()
+    inherit_schedule(db, run, prior)
     pending = TaskHealthRetry(run_id=run.id, task_revision=task.updated_at,
         expires_at=original_schedule(db, run)+WINDOW, last_reason="账号暂时异常，尚未开始发送")
     db.add(pending)

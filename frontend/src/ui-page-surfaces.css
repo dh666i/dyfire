@@ -69,6 +69,9 @@ html .fire-main .route-view[data-page="/runs"] .run-motion-list { display:grid; 
 html .fire-main .route-view[data-page="/runs"] .run-row { padding:20px; border:0; border-radius:18px; background:transparent; transition:background-color 180ms var(--ui-ease); }
 html .fire-main .route-view[data-page="/runs"] .run-row.is-expanded { background:var(--paper); }
 html .fire-main .route-view[data-page="/runs"] .run-detail { margin-top:12px; padding:12px 0 0; border:0; background:transparent; }
+html .fire-main .route-view[data-page="/runs"] .run-detail :is(span,small) { color:var(--ink); opacity:1; line-height:1.65; font-size:13px; overflow-wrap:anywhere; }
+html .fire-main .route-view[data-page="/runs"] .run-detail .owner-check { margin:8px 0; padding:12px; border-radius:14px; background:color-mix(in srgb, currentColor 5%,transparent); }
+html .fire-main .route-view[data-page="/runs"] .run-detail .owner-check button { max-width:100%; white-space:normal; }
 html .fire-main .route-view[data-page="/runs"] .admin-pagination { margin-top:18px; border:0; padding-top:8px; }
 
 /* Subscription and personal pages: primary task first, supporting lists lighter. */

@@ -8,6 +8,7 @@ permissions:
   contents: write
   packages: write
   actions: read
+  attestations: read
 concurrency:
   group: dyfire-release
   cancel-in-progress: false

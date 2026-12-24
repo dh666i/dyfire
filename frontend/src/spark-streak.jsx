@@ -29,6 +29,21 @@ export function SparkSummary({spark,name,onClick,inline=false,compact=false,show
   return onClick ? <button type="button" className={className} data-streak-state={snapshot.stale?'stale':snapshot.state} aria-label={`查看 ${name || '好友'} 的火花详情`} onClick={onClick}>{content}<StatusIcon kind="chevronRight" className="streak-summary-chevron"/></button> : <span className={className} data-streak-state={snapshot.stale?'stale':snapshot.state}>{content}</span>;
 }
 
+function SparkCalendar({days}){
+  const [selected,setSelected]=useState(null);
+  if(!Array.isArray(days)||days.length!==28)return null;
+  const entry=days.find(day=>day.date===selected)||days.at(-1);
+  const label=day=>`${day.date.slice(5).replace('-','月')}日 · ${day.state==='unknown'?'无观测记录':streakSummary(day)}`;
+  return <section className="streak-calendar">
+    <h3>近 28 天 · 火花观测</h3>
+    <div>{days.map(day=><button key={day.date} type="button" data-state={day.state}
+      aria-label={label(day)} aria-pressed={entry.date===day.date}
+      onClick={()=>setSelected(day.date)} onFocus={()=>setSelected(day.date)}>
+      {Number(day.date.slice(-2))}</button>)}</div>
+    <p aria-live="polite">{label(entry)}</p><small>仅展示平台变化记录和最近一次读取。灰色表示没有记录。</small>
+  </section>
+}
+
 export function SparkDetail({target,onClose,request}) {
   const [value,setValue] = useState(null);
   const [error,setError] = useState('');
@@ -75,6 +90,7 @@ export function SparkDetail({target,onClose,request}) {
       {loading&&<div className="streak-read-status" role="status"><StatusIcon kind="loading"/>正在读取火花记录…</div>}
       {error&&<div className="streak-read-error" role="alert"><span>{error}</span><Button variant="quiet" onClick={()=>items.length?more():setAttempt(count=>count+1)}>重试</Button></div>}
       {(snapshot.state==='recovering'||snapshot.state==='broken'||snapshot.platform_text)&&<section className="streak-recovery"><h3>平台状态</h3>{snapshot.platform_text&&<p>{snapshot.platform_text}</p>}{snapshot.state==='recovering'&&recoverCurrent!==null&&recoverTotal!==null&&recoverCurrent<=recoverTotal&&<p>平台重燃进度 <b>{recoverCurrent} / {recoverTotal}</b></p>}{['recovering','broken'].includes(snapshot.state)&&<p className="streak-muted">请在抖音聊天页查看是否可重燃及当前要求，以平台提示为准。</p>}</section>}
+      <SparkCalendar key={path} days={visibleValue?.calendar}/>
       <section className="streak-milestones"><h3>火花里程碑</h3>{milestones.length?<ul>{milestones.map((item,index)=><li key={`${item.days}-${item.observed_at}-${index}`}><span className="streak-milestone-number">{item.days}<small> 天</small></span><div><b>{item.kind==='first_observed'?'首次读取已达到':'观测到跨越里程碑'}</b><time>{streakTime(item.observed_at,true)}</time></div></li>)}</ul>:<p className="streak-muted">{loading?'读取中…':'尚无已观测到的里程碑'}</p>}</section>
       <section className="streak-history"><h3>真实变化记录</h3>{items.length?<ol>{items.map((item,index)=><li key={item.id||`${item.observed_at}-${index}`}><span className="streak-history-dot" aria-hidden="true"/><div><b>{streakSummary(item)}</b><time>{streakTime(item.observed_at,true)}</time>{item.platform_text&&<p>{item.platform_text}</p>}</div></li>)}</ol>:<p className="streak-muted">{loading?'读取中…':error?'记录暂未加载':snapshot.observed_at?'暂无更多变化记录':'尚未读取到平台火花，不会用发送次数推算天数。'}</p>}{visibleValue?.has_more&&<Button variant="quiet" busy={moreBusy} onClick={more}>加载更多记录</Button>}</section>
     </div>
