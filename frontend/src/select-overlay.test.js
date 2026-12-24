@@ -4,9 +4,11 @@ import {JSDOM} from 'jsdom';
 import {installSelectOverlay} from './select-overlay.js';
 import {hasConfirmedExecution} from './onboarding-state.js';
 
-function fixture(t) {
+function fixture(t, reducedMotion=true) {
   const dom=new JSDOM('<button id="outside">outside</button><select aria-label="账号"><option>A</option><option>B</option><option disabled>C</option><option>D</option></select>');
   const {window}=dom,select=window.document.querySelector('select');
+  // Keep the synchronous focus and activation tests independent of jsdom defaults.
+  window.matchMedia=query=>({matches:reducedMotion&&query==='(prefers-reduced-motion: reduce)'});
   const overlay=installSelectOverlay(window),errors=[],changes=[];
   window.addEventListener('error',event=>{errors.push(event.message);event.preventDefault()});
   select.addEventListener('change',()=>changes.push(select.value));
@@ -16,6 +18,23 @@ function fixture(t) {
   t.after(()=>{assert.deepEqual(errors,[]);overlay.destroy();dom.window.close()});
   return {window,select,errors,changes,key,pointer,open,menu:()=>window.document.querySelector('.fire-select-menu')};
 }
+
+test('animated exit immediately disables the old list and leaves its replacement active',async t=>{
+  const f=fixture(t,false);
+  f.open();
+  const exiting=f.menu();
+  f.key('Escape');
+  assert.equal(exiting.inert,true);
+  assert.equal(exiting.getAttribute('aria-hidden'),'true');
+  assert.ok(exiting.classList.contains('is-closing'));
+  assert.equal(f.select.hasAttribute('aria-expanded'),false);
+  f.open();
+  const active=f.window.document.getElementById(f.select.getAttribute('aria-controls'));
+  assert.ok(active&&active!==exiting);
+  await new Promise(resolve=>f.window.setTimeout(resolve,180));
+  assert.equal(exiting.isConnected,false);
+  assert.equal(f.menu(),active);
+});
 
 test('a pointer choice publishes the intended value and restores focus without throwing',t=>{
   const f=fixture(t);f.open();f.menu().children[1].click();
