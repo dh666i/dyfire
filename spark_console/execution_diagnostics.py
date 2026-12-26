@@ -26,7 +26,8 @@ async def structural_evidence(page):
 
 def encode(value):
     allowed = {'dom_ready','editor','password','challenge','unavailable',
-               'no_outgoing_media','ambiguous_media','no_new_media','list_replaced','failed_row','pending_row'}
+               'no_outgoing_media','ambiguous_media','no_new_media','list_replaced','failed_row','pending_row',
+               'click_uncertain','not_armed'}
     return json.dumps({k:v for k,v in (value or {}).items() if k in allowed and type(v) is bool},separators=(',',':'))
 
 

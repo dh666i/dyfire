@@ -17,17 +17,20 @@ PRODUCT_ACCOUNT_PAGE_SIZE = 100
 def build_product_router(engine,auth,page):
     router=APIRouter()
 
+    def notifications(request, db, user_id):
+        from spark_console.ops_history import history_path
+        from spark_console.web.inbox import entries
+        return entries(db, user_id, history=history_path(request.app.state.settings))
+
     @router.get('/api/attention')
     def attention_json(request:Request):
-        from spark_console.web.inbox import entries
         with session_scope(engine) as db:
             user,record=auth.current(request,db)
-            return {'csrf':record.csrf_token,'items':entries(db,user.id)}
+            return {'csrf':record.csrf_token,'items':notifications(request,db,user.id)}
 
     @router.get('/api/attention/device')
     def device_attention(request:Request):
         from spark_console.models import NotificationPolicy
-        from spark_console.web.inbox import entries
         from datetime import datetime
         from zoneinfo import ZoneInfo
         from fastapi.responses import JSONResponse
@@ -41,23 +44,22 @@ def build_product_router(engine,auth,page):
                 quiet=(start<=hour<end if start<end else hour>=start or hour<end)
                 if not (policy.quiet_enabled and quiet):
                     categories=set(policy.events.split(','))
-                    ids=[row['id'] for row in entries(db,user.id)
+                    ids=[row['id'] for row in notifications(request,db,user.id)
                          if not row['read'] and row.get('category') in categories][:100]
             return JSONResponse({'owner':user.id,'items':ids,
                 'minutes':policy.interval_minutes if policy else 60},headers={'Cache-Control':'no-store'})
 
     @router.post('/api/attention/read')
     async def read_attention_json(request:Request):
-        from spark_console.web.inbox import entries
         values=await request.json()
         with session_scope(engine) as db:
             user,record=auth.current(request,db);auth.csrf(record,values.get('csrf_token',''))
-            items=entries(db,user.id);item_id=str(values.get('item_id') or '')
+            items=notifications(request,db,user.id);item_id=str(values.get('item_id') or '')
             if item_id!='all' and not any(i['id']==item_id for i in items):raise HTTPException(404,'通知不存在')
             for item in items:
                 if not item['read'] and (item_id=='all' or item['id']==item_id):
                     AuditService(db).write(user.id,'inbox.read','notification',item['id'])
-            return {'ok':True,'items':entries(db,user.id)}
+            return {'ok':True,'items':notifications(request,db,user.id)}
 
     @router.get('/api/account-center')
     def account_center_json(request:Request):
@@ -85,11 +87,10 @@ def build_product_router(engine,auth,page):
 
     @router.post('/attention/read')
     def read_attention(request:Request,csrf_token:str=Form(''),item_id:str=Form('')):
-        from spark_console.web.inbox import entries
         from spark_console.services.audits import AuditService
         with session_scope(engine) as db:
             user,record=auth.current(request,db);auth.csrf(record,csrf_token)
-            items=entries(db,user.id)
+            items=notifications(request,db,user.id)
             if item_id!='all' and not any(i['id']==item_id for i in items):raise HTTPException(404,'通知不存在')
             for item in items:
                 if not item['read'] and (item_id=='all' or item['id']==item_id):AuditService(db).write(user.id,'inbox.read','notification',item['id'])
@@ -105,8 +106,7 @@ def build_product_router(engine,auth,page):
             ).order_by(DouyinAccount.updated_at.desc(), DouyinAccount.id)
                 .limit(PRODUCT_ACCOUNT_PAGE_SIZE)).all()
             runs=db.execute(select(TaskRun,SparkTask).join(SparkTask).where(SparkTask.owner_user_id==user.id,TaskRun.status.in_(['failed','submitted_unconfirmed']),TaskRun.scheduled_for>=datetime.now(timezone.utc)-timedelta(days=7)).order_by(TaskRun.scheduled_for.desc()).limit(50)).all()
-            from spark_console.web.inbox import entries
-            return page(request,'attention.html',title='待处理事项',accounts=accounts,account_health=health_views(db,accounts),runs=runs,inbox=entries(db,user.id),**context)
+            return page(request,'attention.html',title='待处理事项',accounts=accounts,account_health=health_views(db,accounts),runs=runs,inbox=notifications(request,db,user.id),**context)
 
     @router.get('/account-center')
     def account_center(request:Request):

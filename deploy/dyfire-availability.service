@@ -6,7 +6,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 DynamicUser=yes
-ExecStart=/usr/bin/python3 -I /opt/dyfire-monitor/check_availability.py
+StateDirectory=dyfire-monitor
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I /opt/dyfire-monitor/check_availability.py --state-file /var/lib/dyfire-monitor/checks.json
 TimeoutStartSec=210s
 NoNewPrivileges=true
 PrivateTmp=true

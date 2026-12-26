@@ -334,11 +334,15 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
 
     @app.get('/health/delivery')
     def delivery_quality():
-        from spark_console.delivery_health import summary
+        from spark_console.delivery_health import monitoring_state, summary
         with session_scope(engine) as db:
-            status = summary(db)['status']
+            quality = summary(db)
+        status = quality['status']
+        headers = {'Cache-Control': 'no-store'}
+        if monitoring_state(quality) == 'observing':
+            headers['X-Dyfire-Delivery'] = 'observing'
         return JSONResponse({'status': status}, status_code=200 if status == 'ready' else 503,
-                            headers={'Cache-Control': 'no-store'})
+                            headers=headers)
 
     @app.get('/health/execution')
     def execution_health():

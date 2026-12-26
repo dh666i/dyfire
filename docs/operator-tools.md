@@ -4,7 +4,16 @@
 
 ## 只读站外健康检查
 
-`python scripts/check_availability.py` 依次读取公网 `dyfire.cn` 的 `/health/ready`、`/health/execution`、`/health/delivery` 和 `/api/version`。这些请求经过香港桥接，不触发发送。上线新端点后再启用定时检查。设置仓库变量 `DYFIRE_MONITOR_ENABLED=true` 可使用 GitHub Actions 的 15 分钟计划，实际开始时间会受队列影响。
+站点和发送质量分别监测。检查经过香港桥接，只读取公开状态，不触发发送。GitHub 上的两项定时检查共用仓库变量 `DYFIRE_MONITOR_ENABLED=true`，按 15 分钟计划错开执行，实际开始时间受队列影响。
+
+| 工作流 | 手动验收命令 | 检查内容 |
+|---|---|---|
+| Public availability | `python scripts/check_availability.py --scope site` | 网站就绪、执行心跳和版本接口 |
+| Delivery quality | `python scripts/check_availability.py --scope delivery` | `/health/delivery` 的发送确认质量 |
+
+直接运行 `python scripts/check_availability.py` 仍会严格检查全部端点。手动验收和手动触发的工作流始终报告当前故障，任何一项异常都返回退出码 1。定时检查保留每一项的 HTTP 状态和摘要。新异常首次触发失败，持续异常显示警告，恢复会写一条恢复通知。定时任务成功只表示本轮没有新增异常，当前状态请看运行摘要。GitHub 的站外推送取决于个人通知设置。Actions 缓存仅保存检查项和未结束的异常类型，缓存丢失时会再次提醒。不要将同一份状态文件用于不同检查范围。
+
+发送质量接口明确返回 `503 degraded` 表示近期任务确认异常。超时、无效响应和网关错误单独记为接口不可用，不清除已有告警。最近 5 分钟的记录留给延迟核对。样本不足 5 条时保留原就绪响应并增加 `X-Dyfire-Delivery: observing`，不确认恢复。管理员站内提醒按异常发生和恢复各生成一次，使用监控历史库保存状态，每分钟评估一次。升级时需要同时更新 Web、监控、执行和认证服务。已提交但没有可靠回执的记录保持待核实，系统不会因此补发。
 
 也可以在独立的 Linux 监控主机上安装五分钟检查。只需 Python 3、系统证书和 systemd。服务使用临时用户，无需复制生产配置。先从项目根目录执行以下命令。
 
@@ -17,7 +26,7 @@ sudo journalctl -u dyfire-availability.service -n 25
 sudo systemctl enable --now dyfire-availability.timer
 ```
 
-失败时退出码为 1，详情写入系统日志。需要站外即时告警时，应将服务失败事件接入已有告警渠道。停用时运行 `sudo systemctl disable --now dyfire-availability.timer`。
+定时服务将异常状态保存在 `/var/lib/dyfire-monitor/checks.json`，仅新增异常返回退出码 1。日志中 `opened`、`active` 和 `closed` 分别表示新增、所有持续中和本次已恢复的异常。启用站外提醒时，可把这些状态变化接入已有告警渠道。停用时运行 `sudo systemctl disable --now dyfire-availability.timer`。
 
 ## 发布与验收
 

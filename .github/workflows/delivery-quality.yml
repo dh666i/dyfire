@@ -1,0 +1,42 @@
+name: Delivery quality
+on:
+  schedule:
+    - cron: '10,25,40,55 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dyfire-delivery-quality
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || vars.DYFIRE_MONITOR_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Strict manual check
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 scripts/check_availability.py --scope delivery
+      - name: Restore scheduled incident state
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/dyfire-delivery.json
+          key: dyfire-monitor-delivery-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: dyfire-monitor-delivery-v1-
+      - name: Check delivery quality and notify on changes
+        id: probe
+        if: github.event_name == 'schedule'
+        run: python3 scripts/check_availability.py --scope delivery --state-file "$RUNNER_TEMP/dyfire-delivery.json"
+      - name: Save changed incident state even on first failure
+        if: always() && steps.probe.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/dyfire-delivery.json
+          key: dyfire-monitor-delivery-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Incident remains open — see the check summary
+        if: always() && steps.probe.outputs.ongoing == 'true'
+        run: echo 'The previous alert remains active.'

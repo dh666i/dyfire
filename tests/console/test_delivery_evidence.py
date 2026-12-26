@@ -22,7 +22,7 @@ def test_only_durable_ids(raw, expected):
 def test_sticker_timeout_preserves_pending_id_without_second_send():
     from tests.test_stickers import _Page
     page = _Page()
-    page.evaluate = AsyncMock(side_effect=[[], {"source":"dom", "pending":True, "messageId":"record-1"}])
+    page.evaluate = AsyncMock(side_effect=[{"installed":True}, {"source":"dom", "pending":True, "messageId":"record-1"}, None])
     page.wait_for_function = AsyncMock(side_effect=TimeoutError())
     checkpoint = AsyncMock()
     result = asyncio.run(send_douyin_sticker(page, on_submitted=checkpoint))
@@ -55,7 +55,7 @@ def test_real_chromium_receipts_match_rendered_rows_only():
                 assert not await message_present(page, "20")
                 assert not await message_present(page, "30")
                 await page.evaluate("""() => document.querySelector("main").insertAdjacentHTML("beforeend",
-                    '<div class="outgoing" data-status="sending" data-message-id="40"><img></div>')""")
+                    '<div class="outgoing" data-status="sending" data-message-id="40"><img alt="续火花"></div>')""")
                 assert not await page.evaluate(_WAIT_SCRIPT, {"baseline":old})
                 pending = await page.evaluate(_WAIT_SCRIPT, {"baseline":old, "includePending":True})
                 assert pending["messageId"] == "40" and pending["pending"]

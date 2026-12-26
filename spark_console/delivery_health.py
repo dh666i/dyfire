@@ -9,6 +9,16 @@ from spark_console.models import (
 )
 
 
+MIN_DELIVERY_SAMPLE = 5
+
+
+def monitoring_state(quality):
+    """Keep readiness compatible while withholding recovery on empty windows."""
+    if quality['status'] == 'ready' and quality['sample'] < MIN_DELIVERY_SAMPLE:
+        return 'observing'
+    return quality['status']
+
+
 def delivery_result():
     # Keep the attempt in the audit trail, but count the follow-up outcome only.
     return TaskRun.error_code.is_distinct_from("retry_superseded")
@@ -36,19 +46,19 @@ def summary(db, now=None, *, detailed=False):
         versions.setdefault(key, dict.fromkeys(counts, 0))[status] += count
     total = sum(counts.values())
     pending = counts['submitted_unconfirmed']
-    alarm = total >= 5 and (pending >= 3 and pending * 4 >= total or counts['failed'] * 2 >= total)
+    alarm = total >= MIN_DELIVERY_SAMPLE and (pending >= 3 and pending * 4 >= total or counts['failed'] * 2 >= total)
     # A large volume from the previous release must not conceal a new regression.
     last = db.scalars(select(TaskRun.status).where(
         delivery_result(), TaskRun.scheduled_for.between(recent, end),
         TaskRun.execution_version == VERSION,
         TaskRun.status.in_(tuple(counts))
-    ).order_by(TaskRun.scheduled_for.desc(), TaskRun.id.desc()).limit(5)).all()
-    burst = len(last) == 5 and last.count("success") <= 2
+    ).order_by(TaskRun.scheduled_for.desc(), TaskRun.id.desc()).limit(MIN_DELIVERY_SAMPLE)).all()
+    burst = len(last) == MIN_DELIVERY_SAMPLE and last.count("success") <= 2
     result = {'status': 'degraded' if alarm or burst else 'ready', 'sample':total,
               'unconfirmed':pending,'failed':counts['failed'],'success':counts['success']}
     if detailed:
         result['release'] = dict(version=VERSION, sample=len(last), success=last.count('success'),
-                                 status='degraded' if burst else 'observing' if len(last) < 5 else 'ready')
+                                 status='degraded' if burst else 'observing' if len(last) < MIN_DELIVERY_SAMPLE else 'ready')
         result['versions'] = [
             {'version':label,'current':current, 'total':sum(group.values()),
              'unconfirmed':group['submitted_unconfirmed'],'success':group['success'],'failed':group['failed']}

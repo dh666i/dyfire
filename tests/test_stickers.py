@@ -90,7 +90,7 @@ class _Page:
         }
 
     async def evaluate(self, *_args):
-        return [{"key": "old-message"}]
+        return {"installed": True}
 
     def locator(self, selector):
         if "emojiPanel" in selector or "EmojiPanel" in selector or "stickerPanel" in selector or "StickerPanel" in selector:
@@ -149,6 +149,23 @@ class NativeStickerSendTests(unittest.IsolatedAsyncioTestCase):
             await send_douyin_sticker(page, on_submitted=lambda:order.append('checkpoint'))
         self.assertTrue(caught.exception.submitted)
         self.assertEqual(order, ['ready','checkpoint','click'])
+        self.assertEqual(page.editor.pressed, [])
+
+    async def test_interrupted_click_only_preserves_a_read_only_id(self):
+        from unittest.mock import AsyncMock
+        page = _Page()
+        page.evaluate = AsyncMock(side_effect=[
+            {"installed": True}, {"source": "dom", "messageId": "42", "pending": True}, None
+        ])
+        async def click(**options):
+            if not options.get('trial'):
+                page.item.clicks += 1
+                raise TimeoutError('click response lost')
+        page.item.click = click
+        result = await send_douyin_sticker(page)
+        self.assertFalse(result.confirmed)
+        self.assertEqual(result.message_id, '42')
+        self.assertEqual(page.item.clicks, 1)
         self.assertEqual(page.editor.pressed, [])
 
     async def test_failed_checkpoint_prevents_sticker_selection(self):

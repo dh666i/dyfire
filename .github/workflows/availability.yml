@@ -10,12 +10,33 @@ concurrency:
   cancel-in-progress: false
 jobs:
   check:
-    # Activate only after the execution-health endpoint is deployed. Manual
-    # dispatch remains available for the deployment acceptance check.
     if: github.event_name == 'workflow_dispatch' || vars.DYFIRE_MONITOR_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Verify public entry and execution heartbeat
-        run: python3 scripts/check_availability.py
+        with:
+          persist-credentials: false
+      - name: Strict manual check
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 scripts/check_availability.py --scope site
+      - name: Restore scheduled incident state
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/dyfire-site.json
+          key: dyfire-monitor-site-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: dyfire-monitor-site-v1-
+      - name: Check public entry and execution heartbeat and notify on changes
+        id: probe
+        if: github.event_name == 'schedule'
+        run: python3 scripts/check_availability.py --scope site --state-file "$RUNNER_TEMP/dyfire-site.json"
+      - name: Save changed incident state even on first failure
+        if: always() && steps.probe.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/dyfire-site.json
+          key: dyfire-monitor-site-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Incident remains open — see the check summary
+        if: always() && steps.probe.outputs.ongoing == 'true'
+        run: echo 'The previous alert remains active.'

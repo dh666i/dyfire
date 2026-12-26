@@ -10,23 +10,35 @@ from spark_console.models import AuditEvent,DouyinAccount,DouyinContactIdentity,
 INBOX_ACCOUNT_LIMIT = 100
 INBOX_READ_EVENT_LIMIT = 1000
 
-def entries(db,user_id):
+def entries(db,user_id, *, history=None):
     since=datetime.now(timezone.utc)-timedelta(days=7)
     result=[]
     def add(key,title,detail,url,at,tone='warning',priority=3):
         category = {'account':'account_alert', 'recovered':'account_recovered', 'expiry':'expiry',
-                    'delivery-quality':'account_alert', 'run':'task_failed' if tone!='success' else None}.get(key.split(':',1)[0])
+                    'delivery-quality':'account_recovered' if tone=='success' else 'account_alert',
+                    'run':'task_failed' if tone!='success' else None}.get(key.split(':',1)[0])
         result.append(dict(category=category, id=hashlib.sha256(key.encode()).hexdigest()[:36],title=title,detail=detail,url=url,at=at,tone=tone,priority=priority))
     from spark_console.models import User, TaskRunEvent
     if db.scalar(select(User.role).where(User.id == user_id)) == 'admin':
-        from spark_console.delivery_health import summary
+        from spark_console.delivery_health import monitoring_state, summary
+        from spark_console.ops_history import delivery_incident
         quality = summary(db)
-        if quality['status'] == 'degraded':
-            stamp = datetime.now(timezone.utc).astimezone(ZoneInfo('Asia/Shanghai')).replace(
-                hour=0, minute=0, second=0, microsecond=0)
-            add('delivery-quality:'+stamp.date().isoformat(), '发送质量异常',
-                f"近 24 小时有 {quality['unconfirmed']} 条待核实，{quality['failed']} 条明确失败。请查看业务概览。",
-                '/admin/overview', stamp.astimezone(timezone.utc), priority=0)
+        generation, opened, resolved = delivery_incident(history) or (0, None, None)
+        active = opened is not None and resolved is None
+        observing = monitoring_state(quality) == 'observing'
+        if quality['status'] == 'degraded' or (active and observing):
+            if not active:
+                # The UI may see the first bad result before the next monitor tick.
+                generation += 1
+                opened = int(datetime.now(timezone.utc).timestamp())
+            detail = ("近期样本不足，继续观察。已有待核实消息请勿重复发送。" if observing else
+                      f"近 24 小时有 {quality['unconfirmed']} 条待核实，{quality['failed']} 条明确失败。请查看业务概览。")
+            add(f'delivery-quality:open:{generation}', '发送质量观察中' if observing else '发送质量异常',
+                detail, '/admin/overview', datetime.fromtimestamp(opened, timezone.utc), priority=0)
+        elif not observing and resolved is not None and resolved >= since.timestamp():
+            add(f'delivery-quality:resolved:{generation}', '发送质量已恢复',
+                '发送质量已回到正常范围。此前待核实的消息仍需单独核对。',
+                '/admin/overview', datetime.fromtimestamp(resolved, timezone.utc), 'success', priority=2)
     accounts=db.scalars(select(DouyinAccount).where(
         DouyinAccount.owner_user_id==user_id,
         DouyinAccount.validation_state.in_(('temporary','verification','invalid')),
@@ -118,7 +130,8 @@ def entries(db,user_id):
         read=set(db.scalars(select(AuditEvent.resource_id).where(
             AuditEvent.actor_user_id==user_id,
             AuditEvent.action=='inbox.read',
-            AuditEvent.created_at>=since,
+            or_(AuditEvent.created_at>=since, AuditEvent.resource_id.in_(
+                [item['id'] for item in result if item['url']=='/admin/overview'])),
             AuditEvent.resource_id.in_(notification_ids),
         ).order_by(AuditEvent.created_at.desc()).limit(INBOX_READ_EVENT_LIMIT)).all())
     for item in result:item['read']=item['id'] in read

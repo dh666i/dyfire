@@ -136,6 +136,51 @@ def collect_sample(db, root: Path, previous_ticks, *, now: datetime, since: date
             "load": _load_metrics(root)["one"], "logins": logins, "sends": sends}, ticks
 
 
+def record_delivery_state(path: Path, quality: dict, now: datetime) -> None:
+    """Store a single incident generation alongside the existing host metrics."""
+    from spark_console.delivery_health import monitoring_state
+    if monitoring_state(quality) == 'observing':
+        return  # Expiry of old samples is not evidence of recovery.
+    stamp = int(now.timestamp())
+    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS delivery_incident ("
+            "slot INTEGER PRIMARY KEY CHECK(slot=1), generation INTEGER NOT NULL,"
+            "opened INTEGER NOT NULL, resolved INTEGER)"
+        )
+        if quality['status'] == 'degraded':
+            db.execute(
+                "INSERT INTO delivery_incident VALUES(1,1,?,NULL) "
+                "ON CONFLICT(slot) DO UPDATE SET generation=generation+1,"
+                "opened=excluded.opened,resolved=NULL WHERE resolved IS NOT NULL AND resolved<=?",
+                (stamp, stamp),
+            )
+        elif quality['status'] == 'ready':
+            db.execute(
+                "UPDATE delivery_incident SET resolved=? WHERE resolved IS NULL AND opened<=?",
+                (stamp, stamp),
+            )
+
+
+def delivery_incident(path: Path | None) -> tuple[int, int, int | None] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            return db.execute("SELECT generation,opened,resolved FROM delivery_incident WHERE slot=1").fetchone()
+    except sqlite3.Error:
+        # Older monitors have no transition table. Keep live warnings available.
+        return None
+
+
+def collect_delivery_state(engine, path: Path, now: datetime) -> None:
+    from spark_console.delivery_health import summary
+
+    with session_scope(engine) as db:
+        quality = summary(db, now)
+    record_delivery_state(path, quality, now)
+
+
 def main() -> None:
     if "--health" in sys.argv:
         path = Path(os.environ.get("SPARK_DATA_DIR", "/data")) / HISTORY_FILE
@@ -145,6 +190,7 @@ def main() -> None:
     root = Path(os.environ["SPARK_HOST_METRICS_DIR"])
     engine = create_engine_for(settings)
     previous_ticks = None
+    next_quality = 0.0
     previous_time = datetime.now(timezone.utc)
     while True:
         started = time.monotonic()
@@ -158,6 +204,12 @@ def main() -> None:
             # Keep business data and SQL parameters out of the monitor log.
             logging.error("Resource sample failed; retrying next interval")
             previous_ticks, previous_time = None, now
+        if started >= next_quality:
+            next_quality = started + 60
+            try:
+                collect_delivery_state(engine, history_path(settings), now)
+            except Exception:
+                logging.error("Delivery quality check unavailable, preserving previous incident")
         time.sleep(max(0.1, SAMPLE_SECONDS - (time.monotonic() - started)))
 
 
