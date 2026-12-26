@@ -25,6 +25,7 @@ from core.web_chat import (
 )
 from spark_console.credentials import CredentialError, CredentialPayload
 from spark_console.browser_pool import BrowserSlot
+from spark_console.execution_diagnostics import sticker_diagnostics, structural_evidence
 from core.streak_observation import read_streak_observations
 from core.session_health import require_session, wait_for_session, SessionUnavailable
 
@@ -365,6 +366,7 @@ class DouyinExecutor:
                         )
                     except NativeStickerSubmissionError as error:
                         message_submitted = True
+                        self._diagnostics.update(sticker_diagnostics(error.diagnostics))
                         observation = getattr(error, "observation", None)
                         if observation:
                             self._diagnostics[observation] = True
@@ -384,6 +386,7 @@ class DouyinExecutor:
                         )
                     message_submitted = sticker_result.submitted
                     delivery_confirmed = sticker_result.confirmed
+                    self._diagnostics.update(sticker_diagnostics(sticker_result.diagnostics))
                     receipt = {"source": "native_sticker", "reason": sticker_result.reason,
                                "message_id": sticker_result.message_id, "confirmed": delivery_confirmed}
                     if on_receipt is not None and (receipt["message_id"] or delivery_confirmed):
@@ -534,7 +537,6 @@ class DouyinExecutor:
                     receipt=receipt,
                 )
             finally:
-                from spark_console.execution_diagnostics import structural_evidence
                 if message_submitted and on_authenticated is not None:
                     # Read the current window only. No extra navigation or lookup.
                     try:

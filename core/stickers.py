@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 from core.message_rows import ROW_EVIDENCE
@@ -49,6 +49,8 @@ class NativeStickerSubmissionError(NativeStickerError):
 
     def __init__(self, message: str):
         super().__init__(message, submitted=True)
+        self.observation: str | None = None
+        self.diagnostics: dict = {}
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class NativeStickerSendResult:
     confirmed: bool
     reason: str = ""
     message_id: str | None = None
+    diagnostics: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 # DOM layout changes (including an opening/closing picker) are not receipts.
@@ -108,13 +111,15 @@ _STICKER_ROWS = r"""(name = '续火花') => {
     const previous = unique.get(key);
     if (previous) {
       // Conflicting renders must never promote a pending or failed bubble.
-      previous.failed ||= failed || previous.markerOnly !== markerOnly ||
-                         Boolean(client && previous.client && previous.client !== client);
+      previous.renders += 1;
+      if (client && previous.client && previous.client !== client) previous.conflict = 'multiple_clients';
+      if (previous.markerOnly !== markerOnly) previous.conflict = 'content_changed';
+      previous.failed ||= failed;
       previous.pending ||= pending;
       previous.client ||= client;
       continue;
     }
-    const entry = {key, node: nodeKey(node), id: id || null, client, failed, pending, markerOnly, sticker};
+    const entry = {key, node: nodeKey(node), id: id || null, client, failed, pending, markerOnly, sticker, renders:1};
     if (id || client) unique.set(key, entry);
     result.push(entry);
   }
@@ -127,56 +132,87 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   const old = new Set(baseline.map(row => row.key));
   const clients = new Set(baseline.map(row => row.client).filter(Boolean));
   const anchor = baseline.at(-1);
-  const unknown = reason => ({reason, result: false});
-  const conflict = reason => {
+  const unknown = reason => ({reason, result:false});
+  const conflict = (cause, reason = 'ambiguous_media') => {
+    state.conflict = cause;
     state.blocked = reason;
     return unknown(reason);
   };
   if (state.blocked) return unknown(state.blocked);
-  let anchored = !anchor;
-  const added = [];
-  for (const row of rows) {
-    if (old.has(row.key) || clients.has(row.client)) {
-      anchored = row.key === anchor?.key || Boolean(row.client && row.client === anchor?.client);
-      added.length = 0;
-      continue;
-    }
-    const linked = (state.client && state.client === row.client) || (state.id && state.id === row.id);
-    if (linked && row.failed) return conflict('failed_row');
-    if (row.markerOnly) {
-      if (linked) return conflict('ambiguous_media');
-      continue;
-    }
-    if (row.failed && row !== rows.at(-1)) continue;
-    if (anchored || linked) added.push(row);
+
+  const linked = row => (state.client && state.client === row.client) || (state.id && state.id === row.id);
+  let anchored = !anchor, start = 0;
+  for (const [i, row] of rows.entries()) {
+    if (!old.has(row.key) && !clients.has(row.client)) continue;
+    if (linked(row)) return conflict('baseline_id');
+    anchored = row.key === anchor?.key || Boolean(row.client && row.client === anchor?.client);
+    start = i + 1;
   }
-  if (added.length > 1) return conflict('ambiguous_media');
-  const row = added[0];
+  // When the anchor scrolls away, a known ID can locate the new tail. Do
+  // not silently drop its neighbours: a second distinct send must veto it.
+  const tail = rows.slice(start);
+  const candidates = anchored || tail.some(linked) ? tail.filter(row => !row.markerOnly || row.conflict) : [];
+  state.last = Math.min(99, candidates.reduce((sum, row) => sum + (row.renders || 1), 0));
+  state.peak = Math.max(state.peak || 0, state.last);
+  const added = candidates.filter(row => !row.failed && !row.conflict);
+  for (const row of tail) {
+    if (row.conflict) return conflict(row.conflict);
+    if (!row.failed && !row.markerOnly) continue;
+    if (linked(row) || (row.failed && row === rows.at(-1)) ||
+        (row.client && added.some(other => other.client === row.client))) {
+      if (row.failed) return conflict('failed_row', 'failed_row');
+      return conflict('content_changed');
+    }
+  }
+
+  // A local sending bubble and its acknowledged copy can briefly coexist.
+  // Pin both identifiers, but return no receipt until the local copy leaves.
+  let row = added[0];
+  const overlap = added.length > 1;
+  if (overlap) {
+    const ids = new Set(added.map(r => r.id).filter(Boolean));
+    if (ids.size > 1) return conflict('multiple_ids');
+    if (new Set(added.map(r => r.client).filter(Boolean)).size > 1) return conflict('multiple_clients');
+    const local = added.find(r => r.client && !r.id && r.pending);
+    const remote = added.find(r => r.id);
+    const usable = id => /^[A-Za-z0-9:_-]{1,160}$/.test(id) && !/^(0+$|undefined$|null$|data-)/i.test(id);
+    if (added.length !== 2 || !local || !remote || local.client !== remote.client ||
+        !usable(local.client) || !usable(remote.id) || !(local.sticker || remote.sticker)) {
+      return conflict('unlinked');
+    }
+    row = remote;
+  }
   if (!row) {
     const reason = !rows.length ? 'no_outgoing_media' : anchored ? 'no_new_media' : 'list_replaced';
-    const result = includePending && state.id && !rows.some(r => r.id === state.id)
+    const result = includePending && !state.overlap && state.id && !rows.some(r => r.id === state.id)
       ? {source:'dom', reason:'observed_id', messageId:state.id, pending:true} : false;
     return {reason, result};
   }
-  if (row.failed) return conflict('failed_row');
+  if (added.at(-1) !== rows.at(-1)) return conflict('tail_changed');
+  if (state.id && row.id && state.id !== row.id) return conflict('id_changed');
+  if (state.client && row.client && state.client !== row.client) return conflict('client_changed');
   // A client placeholder can acquire a server ID in place.
   const promoted = anchored && state.client && !state.id && row.id && !row.client &&
     state.node && row.node === state.node;
   const correlated = promoted || (state.id && state.id === row.id) ||
                      (state.client && state.client === row.client);
-  if (row !== rows.at(-1) ||
-      (state.id && row.id && state.id !== row.id) ||
-      (state.client && row.client && state.client !== row.client) ||
-      ((state.id || state.client) && !correlated)) return conflict('ambiguous_media');
-  if (!row.sticker && !(state.sawSticker && correlated)) return unknown('no_new_media');
-  if (!anchor && !row.pending && !(state.sawPending && correlated))
+  if ((state.id || state.client) && !correlated) return conflict('unlinked');
+  if (!overlap && !row.sticker && (state.overlap || !(state.sawSticker && correlated)))
+    return unknown('no_new_media');
+  if (!anchor && !overlap && !row.pending && !(state.sawPending && correlated))
     return unknown('list_replaced');
-  state.sawPending ||= row.pending && Boolean(row.id || row.client);
+  state.sawPending ||= overlap || (row.pending && Boolean(row.id || row.client));
   state.sawSticker ||= row.sticker;
   state.node = row.node;
   state.client ||= row.client;
   state.id ||= row.id;
+  if (overlap) {
+    state.overlap = true;
+    state.conflict = 'same_client';
+    return unknown('overlap');
+  }
   const pending = row.pending || Boolean(state.id && !row.id);
+  if (state.overlap && (pending || row.renders > 1)) return unknown('pending_row');
   return {
     key: row.key,
     reason: pending ? 'pending_row' : 'new_outgoing_sticker',
@@ -195,7 +231,13 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
   const rows = (""" + _STICKER_ROWS + r""");
   const match = (""" + _MATCH_STICKER + r""");
   let baseline;
-  const state = {token, active:false};
+  const state = {token, active:false, states:[], peak:0, last:0};
+  const note = phase => {
+    if (state.states.at(-1) !== phase) {
+      state.states.push(phase);
+      if (state.states.length > 4) state.states.shift();
+    }
+  };
   const scope = () => {
     const editor = root.querySelector('.messageEditorimChatEditorContainer,[contenteditable="true"],textarea');
     const owner = editor?.closest('[data-conversation-id],[data-chat-id]') || root;
@@ -209,6 +251,8 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
     if (!state.active || state.blocked) return {reason:state.blocked || 'not_armed',result:false};
     if (!root.isConnected || scope() !== thread) {
       state.blocked = 'list_replaced';
+      state.conflict = 'thread_changed';
+      note('conflict');
       return {reason:state.blocked,result:false};
     }
     const verdict = match(baseline, rows(name), state, includePending);
@@ -220,8 +264,18 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
         state.visible = key;
         state.since = performance.now();
       }
-      if (performance.now() - state.since < 100) verdict.result = false;
-    } else state.visible = null;
+      if (performance.now() - state.since < 100) {
+        verdict.result = false;
+        verdict.reason = 'pending_row';
+      }
+      note(verdict.result ? 'stable' : 'settling');
+    } else {
+      state.visible = null;
+      if (state.blocked) note('conflict');
+      else if (verdict.reason === 'overlap') note('overlap');
+      else if (verdict.reason === 'pending_row') note('pending');
+      else note('waiting');
+    }
     return verdict;
   };
   const arm = event => {
@@ -249,11 +303,18 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
   return {installed:true};
 }"""
 
-_READ_WATCH = r"""({token, includePending=false, diagnose=false}) => {
+_READ_WATCH = r"""({token, includePending=false}) => {
   const state = window.__sparkStickerWatch;
-  if (state?.token !== token) return diagnose ? 'list_replaced' : false;
+  if (state?.token !== token) return includePending ? {reason:'list_replaced'} : false;
   const verdict = state.scan(includePending);
-  return diagnose ? verdict.reason : verdict.result;
+  // Permanent vetoes cannot recover; only a correlated overlap keeps polling.
+  if (!verdict.result && !includePending && !state.blocked) return false;
+  const diagnostics = {
+    sticker_peak:state.peak, sticker_last:state.last, sticker_states:state.states,
+    sticker_conflict:state.conflict
+  };
+  const reason = verdict.reason === 'overlap' ? 'ambiguous_media' : verdict.reason;
+  return {...(verdict.result || {reason}), diagnostics};
 }"""
 
 _DISPOSE_WATCH = r"""token => {
@@ -364,7 +425,7 @@ async def _confirm(page, timeout: int, token: str):
             finally:
                 if hasattr(handle, "dispose"):
                     await handle.dispose()
-        if isinstance(value, dict) and value.get('source') == 'dom':
+        if isinstance(value, dict) and (value.get('source') == 'dom' or value.get('diagnostics')):
             return value
     except Exception as error:
         raise NativeStickerSubmissionError("原生续火花已进入发送步骤，但页面未能确认是否送达") from error
@@ -408,7 +469,7 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
             pass
 
 
-async def _interrupted_receipt(page, token):
+async def _interrupted_receipt(page, token, error):
     """An interrupted input may already have dispatched. Only allow a later read."""
     try:
         result = await asyncio.wait_for(
@@ -416,8 +477,11 @@ async def _interrupted_receipt(page, token):
         )
     except Exception:
         return None
-    if isinstance(result, dict) and result.get("source") == "dom" and result.get("messageId"):
-        return NativeStickerSendResult(True, False, "input_interrupted", str(result["messageId"]))
+    if isinstance(result, dict):
+        error.diagnostics = result.get("diagnostics") or {}
+        if result.get("source") == "dom" and result.get("messageId"):
+            return NativeStickerSendResult(True, False, "input_interrupted", str(result["messageId"]),
+                                           error.diagnostics)
     return None
 
 
@@ -432,19 +496,20 @@ async def _submit_once(page, item, on_submitted, timeout, token):
     try:
         await item.click(timeout=3000)
     except Exception as error:
-        observed = await _interrupted_receipt(page, token)
-        if observed:
-            return observed
         uncertain = NativeStickerSubmissionError("表情点选结果不明，请先核对聊天记录，系统不会重发")
         uncertain.observation = "click_uncertain"
+        observed = await _interrupted_receipt(page, token, uncertain)
+        if observed:
+            return observed
         raise uncertain from error
     try:
         await page.locator(CHAT_EDITOR_SELECTOR).first.press('Enter')
     except Exception as error:
-        observed = await _interrupted_receipt(page, token)
+        uncertain = NativeStickerSubmissionError("原生续火花已进入发送步骤，但发送按键操作中断")
+        observed = await _interrupted_receipt(page, token, uncertain)
         if observed:
             return observed
-        raise NativeStickerSubmissionError("原生续火花已进入发送步骤，但发送按键操作中断") from error
+        raise uncertain from error
     try:
         await page.keyboard.press('Escape')
     except Exception:
@@ -461,17 +526,18 @@ async def _submit_once(page, item, on_submitted, timeout, token):
             )
         except Exception:
             raise error
-        if not isinstance(evidence, dict) or evidence.get("source") != "dom" or not evidence.get("messageId"):
-            try:
-                reason = await asyncio.wait_for(page.evaluate(
-                    _READ_WATCH, {"token": token, "diagnose": True}), 1)
-                if reason in ("no_outgoing_media", "ambiguous_media", "no_new_media",
-                              "list_replaced", "failed_row", "pending_row", "not_armed"):
-                    error.observation = reason
-            except Exception:
-                pass
+        if isinstance(evidence, dict) and evidence.get("source") == "dom" and not evidence.get("messageId"):
             raise error
+    if not isinstance(evidence, dict) or evidence.get("source") != "dom":
+        uncertain = NativeStickerSubmissionError("表情已提交，缺少可唯一确认的发送回执，请先核对聊天记录")
+        if isinstance(evidence, dict):
+            uncertain.diagnostics = evidence.get("diagnostics") or {}
+            reason = evidence.get("reason")
+            if reason in ("no_outgoing_media", "ambiguous_media", "no_new_media",
+                          "list_replaced", "failed_row", "pending_row", "not_armed"):
+                uncertain.observation = reason
+        raise uncertain
     return NativeStickerSendResult(
         True, not evidence.get("pending"), str(evidence.get("reason") or "new_outgoing_sticker"),
-        str(evidence.get("messageId") or "") or None,
+        str(evidence.get("messageId") or "") or None, evidence.get("diagnostics") or {},
     )

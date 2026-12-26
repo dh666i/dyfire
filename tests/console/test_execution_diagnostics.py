@@ -14,3 +14,23 @@ def test_diagnostic_evidence_discards_text_input_values_and_urls():
     assert json.loads(encode({**value,'arbitrary':'private'}))==value
     assert decode('{"editor":true,"cookie":"secret"}')=={'editor':True}
     assert decode('broken-json')=={}
+
+
+def test_sticker_diagnostics_fit_event_detail_and_exclude_private_values():
+    facts = {
+        'ambiguous_media': True, 'dom_ready': True, 'editor': True, 'password': False,
+        'challenge': False, 'sticker_peak': 99, 'sticker_last': 1,
+        'sticker_conflict': 'multiple_clients',
+        'sticker_states': ['overlap', 'settling', 'pending', 'conflict'],
+    }
+    encoded = encode({**facts, 'client': 'private', 'messageId': 'private',
+                      'sticker_states': ['private', *facts['sticker_states']]})
+    assert len(encoded) <= 240 and 'private' not in encoded
+    assert decode(encoded) == facts
+    assert decode(encode({'sticker_last': True, 'sticker_peak': 12345,
+                          'sticker_conflict': ['bad'], 'sticker_states': [[], 'private', {}]})) == {}
+    assert decode('{"sticker_conflict":"chat text","sticker_states":"private"}') == {}
+    oversized = encode({**facts, 'click_uncertain': True, 'not_armed': True, 'no_new_media': True,
+                        'no_outgoing_media': True, 'pending_row': True})
+    assert len(oversized) <= 240 and decode(oversized)['sticker_conflict'] == 'multiple_clients'
+    assert decode(encode({'sticker_peak': -1, 'sticker_last': 0})) == {'sticker_last': 0}

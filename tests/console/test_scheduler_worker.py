@@ -970,6 +970,81 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 engine.dispose()
 
+    async def test_sticker_overlap_diagnostics_and_submission_persist_together(self):
+        from unittest.mock import AsyncMock
+        from core.stickers import send_douyin_sticker
+        from playwright.async_api import async_playwright
+        from spark_console.executor import DouyinExecutor
+        from spark_console.models import TaskProbe
+        from spark_console.run_diagnostics import bundle
+        from tests.console.test_sticker_observer import composer
+
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                self.skipTest("local Chromium unavailable")
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                for conflict in (False, True):
+                    with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as folder, ExitStack() as cleanup:
+                        now = datetime.now(timezone.utc)
+                        settings = self._settings(Path(folder))
+                        engine = create_engine(settings.database_url)
+                        cleanup.callback(engine.dispose)
+                        create_schema(engine)
+                        _, task_ids = self._seed_health_case(engine, now)
+                        with Session(engine) as db:
+                            task = db.get(SparkTask, task_ids[0])
+                            task.message_kind = "douyin_sticker"
+                            task.message_template = "续火花"
+                            db.commit()
+
+                        page = await browser.new_page(offline=True)
+                        local = 'data-message-id="second-id"' if conflict else 'data-client-message-id="local-a"'
+                        await composer(page, """
+                            const sent = row('data-client-message-id="local-a" data-message-id="platform-a"');
+                            list.innerHTML = old + row('""" + local + """ data-status="sending"') + sent;
+                            setTimeout(() => list.innerHTML = old + sent, 90);
+                        """)
+
+                        async def send(*args, **kwargs):
+                            kwargs['timeout'] = 1000
+                            return await send_douyin_sticker(*args, **kwargs)
+
+                        executor = DouyinExecutor()
+                        cleanup.enter_context(patch.object(executor, '_open_browser', AsyncMock(
+                            return_value={'page': page, 'context': page.context})))
+                        cleanup.enter_context(patch('spark_console.executor.require_session', AsyncMock()))
+                        cleanup.enter_context(patch('spark_console.executor.select_web_chat_target', AsyncMock()))
+                        cleanup.enter_context(patch('core.account_profile.read_self_profile',
+                                                    AsyncMock(return_value={'platform_user_id': 'fixture'})))
+                        cleanup.enter_context(patch('spark_console.executor.send_douyin_sticker', send))
+                        worker = Worker(settings, engine, executor=executor, started_at=now-timedelta(minutes=1))
+                        result = await worker.run_once(now)
+                        self.assertEqual('submitted_unconfirmed' if conflict else 'success', result.status)
+                        self.assertIsNone(result.retry_after)
+                        self.assertEqual(['pick', 'enter'], await page.evaluate('window.actions'))
+                        with Session(engine) as db:
+                            run = db.scalars(select(TaskRun)).one()
+                            self.assertIsNotNone(run.submitted_at)
+                            self.assertEqual(1, run.attempt)
+                            self.assertIsNone(db.scalar(select(TaskProbe)))
+                            self.assertEqual(conflict, run.receipt_json is None)
+                            report = bundle(db, run)
+                            self.assertEqual(1, len(report['structure']))
+                            facts = report['structure'][0]
+                            self.assertEqual(2, facts['sticker_peak'])
+                            self.assertEqual('multiple_ids' if conflict else 'same_client', facts['sticker_conflict'])
+                            self.assertEqual('conflict' if conflict else 'stable', facts['sticker_states'][-1])
+                            self.assertNotIn('platform-a', str(report))
+                            self.assertNotIn('local-a', str(report))
+                            if conflict:
+                                self.assertTrue(facts['ambiguous_media'])
+                            else:
+                                self.assertIn('platform-a', run.receipt_json)
+                        await page.close()
+            finally:
+                await browser.close()
+
     async def test_login_anomaly_preserves_tasks_and_schedules_health_recheck(self):
         now = datetime(2026, 9, 2, 1, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory:

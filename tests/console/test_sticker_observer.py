@@ -162,3 +162,147 @@ def test_first_chat_requires_a_correlated_submission_before_confirmation():
             finally:
                 await browser.close()
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('browser_name', ['chromium', 'webkit'])
+def test_same_message_overlap_requires_a_stable_single_receipt(browser_name):
+    """One click, two renders, one correlated receipt after the placeholder leaves."""
+    async def exercise():
+        async with async_playwright() as pw:
+            engine = getattr(pw, browser_name)
+            if not Path(engine.executable_path).is_file():
+                pytest.skip('local browser unavailable')
+            browser = await engine.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                for first, during, last in [
+                    ("", "local + sent", "old + sent"),
+                    ("old + local", "sent + local", "sent"),
+                    ("old + local", "local + sent", "old + final"),
+                ]:
+                    await composer(page, """
+                        const local = row('data-client-message-id="local-a" data-status="sending"');
+                        const sent = row('data-client-message-id="local-a" data-server-message-id="platform-a" data-status="sent"');
+                        const final = row('data-server-message-id="platform-a" data-status="sent"');
+                        """ + (f"list.innerHTML={first};" if first else "") + """
+                        queueMicrotask(() => {
+                            list.innerHTML = old + """ + during + """;
+                            setTimeout(() => {
+                                list.innerHTML = """ + last + """;
+                                window.settledAt = performance.now();
+                            }, 90);
+                        });
+                    """)
+                    async def checkpoint():
+                        await page.evaluate("() => window.actions.push('checkpoint')")
+                    result = await send_douyin_sticker(page, on_submitted=checkpoint, timeout=1300)
+                    assert result.confirmed and result.message_id == 'platform-a'
+                    assert await page.evaluate('performance.now() - window.settledAt') >= 95
+                    assert await page.evaluate('window.actions') == ['checkpoint', 'pick', 'enter']
+                    assert await page.evaluate('!window.__sparkStickerWatch')
+                    assert result.diagnostics['sticker_peak'] == 2
+                    assert result.diagnostics['sticker_last'] == 1
+                    assert 'overlap' in result.diagnostics['sticker_states']
+                    assert result.diagnostics['sticker_states'][-1] == 'stable'
+                    assert 'platform-a' not in str(result.diagnostics)
+                    assert 'local-a' not in str(result.diagnostics)
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+def test_unresolved_or_contradictory_overlap_never_returns_a_receipt():
+    async def exercise():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                pytest.skip('local Chromium unavailable')
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                for pair, settled, reason in [
+                    ('local + sent', None, 'same_client'),
+                    ('local + sent', 'local', 'same_client'),
+                    ('local + sent', "''", 'same_client'),
+                    ('local + sent', 'other', 'id_changed'),
+                    ('local + sent', 'failed', 'failed_row'),
+                    ('local + sent', 'unrelated', 'client_changed'),
+                    ('local + sent', 'plain', 'same_client'),
+                    ('local + sent', 'stillPending', 'same_client'),
+                    ('local + sent', 'sent + sent', 'same_client'),
+                    ('local + sent', 'foreign', 'content_changed'),
+                    ('sent + other', 'sent', 'multiple_ids'),
+                    ('local + unrelated', 'unrelated', 'multiple_clients'),
+                    ('local + failed', 'sent', 'failed_row'),
+                    ('bad + sent', 'sent', 'failed_row'),
+                    ('local + sent + other', 'sent', 'multiple_ids'),
+                    ('invalidLocal + invalidSent', 'invalidSent', 'unlinked'),
+                    ('local + invalidRemote', 'invalidRemote', 'unlinked'),
+                ]:
+                    await composer(page, """
+                        const local = row('data-client-message-id="local-a" data-status="sending"');
+                        const sent = row('data-client-message-id="local-a" data-server-message-id="platform-a" data-status="sent"');
+                        const other = sent.replace('platform-a','platform-b');
+                        const unrelated = sent.replace('local-a','local-b');
+                        const failed = sent.replace('sent','failed');
+                        const plain = sent.replace('续火花','');
+                        const stillPending = sent.replace('sent','sending');
+                        const bad = local.replace('sending','failed');
+                        const foreign = sent.replace('续火花','其他表情');
+                        const invalidLocal = local.replace('local-a','0');
+                        const invalidSent = sent.replace('local-a','0');
+                        const invalidRemote = sent.replace('platform-a','00');
+                        list.innerHTML = old + """ + pair + ";" + (
+                            f"setTimeout(() => list.innerHTML = old + {settled}, 60);" if settled else ""
+                        ))
+                    with pytest.raises(NativeStickerSubmissionError) as caught:
+                        await send_douyin_sticker(page, timeout=370)
+                    assert caught.value.submitted
+                    assert caught.value.diagnostics['sticker_conflict'] == reason, pair
+                    assert caught.value.diagnostics['sticker_peak'] >= 2, pair
+                    assert await page.evaluate('window.actions') == ['pick', 'enter']
+                    assert await page.evaluate('!window.__sparkStickerWatch')
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+def test_recycled_list_does_not_hide_a_competing_tail_or_reset_the_watch():
+    async def exercise():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                pytest.skip('local Chromium unavailable')
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                setup = """
+                    const local = row('data-client-message-id="local-a" data-status="sending"');
+                    const sent = row('data-client-message-id="local-a" data-server-message-id="platform-a"');
+                    const other = row('data-client-message-id="local-b" data-server-message-id="platform-b"');
+                    list.innerHTML = old + local + sent;
+                """
+                for redraw in [
+                    'other + sent',
+                    'sent + other',
+                    "sent.replace('local-a','local-b') + sent",
+                ]:
+                    await composer(page, setup + """
+                        queueMicrotask(() => list.innerHTML = """ + redraw + """);
+                        setTimeout(() => list.innerHTML = sent, 75);
+                    """)
+                    with pytest.raises(NativeStickerSubmissionError) as caught:
+                        await send_douyin_sticker(page, timeout=400)
+                    assert caught.value.diagnostics['sticker_conflict'] in ('multiple_ids', 'multiple_clients')
+                    assert caught.value.observation == 'ambiguous_media'
+                    assert caught.value.diagnostics['sticker_last'] == 2
+                    assert await page.evaluate('window.actions') == ['pick', 'enter']
+                await composer(page, setup + """
+                    queueMicrotask(() => list.replaceChildren());
+                    setTimeout(() => list.innerHTML = sent + local, 20);
+                    setTimeout(() => list.innerHTML = sent, 85);
+                """)
+                result = await send_douyin_sticker(page, timeout=1200)
+                assert result.confirmed and result.message_id == 'platform-a'
+                assert await page.evaluate('window.actions') == ['pick', 'enter']
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
