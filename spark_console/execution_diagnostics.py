@@ -35,6 +35,10 @@ _CONFLICTS = {
     'baseline_id',
 }
 _STATES = {'waiting', 'overlap', 'pending', 'settling', 'stable', 'conflict'}
+_FILTERS = {
+    'unchanged', 'same_history', 'no_row', 'other_type', 'other_chat', 'direction', 'hidden',
+    'image', 'image_no_id', 'not_sticker', 'anchor_missing', 'anchor_no_id',
+}
 
 
 def sticker_diagnostics(value):
@@ -54,6 +58,12 @@ def sticker_diagnostics(value):
         trace = [s for s in states[-4:] if isinstance(s, str) and s in _STATES]
         if trace:
             result['sticker_states'] = trace
+    count = value.get('sticker_raw')
+    if type(count) is int and 0 <= count <= 99:
+        result['sticker_raw'] = count
+    reason = value.get('sticker_filter')
+    if isinstance(reason, str) and reason in _FILTERS:
+        result['sticker_filter'] = reason
     return result
 
 
@@ -66,6 +76,10 @@ def encode(value):
     for key in _FLAGS:
         if type(value.get(key)) is bool:
             data[key] = value[key]
+    # Drop optional pre-filter telemetry first if an event is crowded.
+    for key in ('sticker_raw', 'sticker_filter'):
+        if key in data:
+            data[key] = data.pop(key)
     encoded = json.dumps(data, separators=(',', ':'))
     while len(encoded) > 240:
         data.popitem()

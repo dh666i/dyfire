@@ -64,15 +64,19 @@ class NativeStickerSendResult:
 
 # DOM layout changes (including an opening/closing picker) are not receipts.
 # Compare only outgoing media rows and never store fallback keys as platform IDs.
-_STICKER_ROWS = r"""(name = '续火花') => {
+_USABLE_ID = r"""id => typeof id === 'string' && /^[A-Za-z0-9:_-]{1,160}$/.test(id) &&
+  !/^(0+$|undefined$|null$|data-)/i.test(id)"""
+_STICKER_ROWS = r"""(name = '续火花', watch = null) => {
   const root = document.querySelector('#sub-app') || document.body;
   if (!root) return [];
   const evidence = (""" + ROW_EVIDENCE + r""");
+  const usable = (""" + _USABLE_ID + r""");
   const ids = '[data-server-message-id],[data-message-id],[data-msg-id],[data-msgid]';
   const bubbles = '[data-client-message-id],[data-direction],[data-is-self],[data-owner],[data-self],[data-e2e*="msg" i],[data-testid*="message" i],[class*="outgoing" i],[class*="bubble" i],[class*="message" i],li[role="listitem"]';
   const media = '[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i],[data-sticker-name],[data-emoji-name],[role="img"][aria-label],img,video,canvas';
   const skip = '[contenteditable="true"],textarea,[class*="chat-input-"],[class*="messageEditor"],[class*="emojiPanel" i],[class*="stickerPanel" i],[class*="avatar" i],[role="dialog"]';
   const seen = new Set(), result = [], unique = new Map();
+  let raw = 0, filtered = '';
   // A prepended historical sticker must not make an old anonymous tail look new.
   // Weak keys track DOM identity only for the lifetime of the current document.
   const anonymous = window.__sparkStickerNodes ||= {
@@ -84,27 +88,73 @@ _STICKER_ROWS = r"""(name = '续火花') => {
   };
   // An identifiable outgoing text row can anchor the tail when older
   // media scrolls out of the virtual list. It can never be a receipt.
-  for (const item of root.querySelectorAll(media + ',' + ids)) {
-    const node = item.closest(ids) || item.closest(bubbles);
-    if (!node || !root.contains(node) || seen.has(node) || item.closest(skip) || !node.getClientRects().length) continue;
+  for (const item of root.querySelectorAll(media + ',' + ids + ',[data-client-message-id]')) {
+    // Reserve even a partially loaded history row. Loading its picture or
+    // adding an accessible name after the click cannot turn it into a send.
+    if (watch && !watch.active) {
+      for (const attr of ['serverMessageId','messageId','msgId','msgid','clientMessageId']) {
+        const value = item.dataset[attr]?.trim();
+        if (value) watch.before.add((attr === 'clientMessageId' ? 'local:' : 'id:') + value);
+      }
+    }
+    if (item.closest(skip)) continue;
     const text = !item.matches(media);
+    if (!text && watch && !watch.active) watch.media.add(item);
+    const fresh = !text && watch?.active && !watch.media.has(item);
+    if (fresh) raw++;
+    const node = item.closest(ids) || item.closest(bubbles);
+    if (!node || !root.contains(node) || !node.getClientRects().length) {
+      if (fresh) filtered = 'no_row';
+      continue;
+    }
+    if (seen.has(node)) continue;
     if (text && (item.dataset.messageType !== 'text' || item.querySelector(media))) continue;
-    if (!text && item.closest('[data-message-type="image"],[data-message-type="video"],[data-message-type="text"]')) continue;
+    const picture = item.matches('img,[role="img"]') ? item : item.querySelector('img[alt],[role="img"][aria-label]');
+    const body = picture || item;
+    if (!text && body.closest('[data-message-type="video"],[data-message-type="text"]')) {
+      if (fresh) filtered = 'other_type';
+      continue;
+    }
+    if (!text && (body.closest('[hidden],[aria-hidden="true"]') || !body.getClientRects().length)) {
+      if (fresh) filtered = 'hidden';
+      continue;
+    }
+    if (watch?.thread) {
+      const owner = item.closest('[data-conversation-id],[data-chat-id]');
+      const thread = owner?.dataset.conversationId || owner?.dataset.chatId;
+      if (thread && thread !== watch.thread) {
+        if (fresh) filtered = 'other_chat';
+        continue;
+      }
+    }
     const row = evidence(node, root, item);
-    if (!row) continue;
+    if (!row) {
+      if (fresh) filtered = 'direction';
+      continue;
+    }
     const {id, client, failed, pending} = row;
     const named = item.closest('[data-sticker-name],[data-emoji-name]') ||
                   item.querySelector('[data-sticker-name],[data-emoji-name]');
     const declared = named?.dataset.stickerName || named?.dataset.emojiName;
-    const picture = item.matches('img,[role="img"]') ? item : item.querySelector('img[alt],[role="img"][aria-label]');
     const label = picture?.alt || picture?.getAttribute('aria-label') || '';
+    const generic = value => ['表情','表情包','贴纸'].includes(value);
+    const labels = [named?.dataset.stickerName, named?.dataset.emojiName, picture?.alt,
+                    picture?.getAttribute('aria-label')].filter(Boolean).map(value => value.trim());
+    const exact = !text && labels.includes(name) && labels.every(value => value === name || generic(value));
+    const image = !text && Boolean(body.closest('[data-message-type="image"]'));
+    // Image is a generic transport type. Only an exact, self-authored
+    // sticker with a real identity can use this path. Retain other IDs as
+    // vetoes if a pending bubble later resolves into a photo.
+    const excluded = image && !(exact && row.self && (id ? usable(id) : usable(client)));
+    if (fresh && excluded) filtered = !exact ? 'image' : !row.self ? 'direction' : 'image_no_id';
     // Keep other named stickers as non-receipts. Their IDs must still veto
     // a previously observed placeholder that resolves to different content.
-    const markerOnly = text || Boolean((declared && declared.trim() !== name) ||
-        (label && !label.includes(name) && !declared && !['表情','表情包','贴纸'].includes(label)));
+    const markerOnly = text || excluded || Boolean((declared && declared.trim() !== name) ||
+        (label && !label.includes(name) && !declared && !generic(label.trim())));
     const sticker = !markerOnly && Boolean(item.closest('[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i]') ||
                     [label, declared, item.title, item.getAttribute('aria-label'),
                      node.getAttribute('aria-label')].some(value => value?.includes(name)));
+    if (fresh && !sticker && !excluded) filtered = 'not_sticker';
     if (!id && !client && !sticker) continue;
     const key = id ? 'id:'+id : client ? 'local:'+client : nodeKey(node);
     seen.add(node);
@@ -119,9 +169,15 @@ _STICKER_ROWS = r"""(name = '续火花') => {
       previous.client ||= client;
       continue;
     }
-    const entry = {key, node: nodeKey(node), id: id || null, client, failed, pending, markerOnly, sticker, renders:1};
+    const entry = {key, node: nodeKey(node), id: id || null, client, failed, pending, markerOnly, sticker,
+                   exact, image, self:row.self, sending:row.sending, sent:row.sent,
+                   hasStatus:row.hasStatus, renders:1};
     if (id || client) unique.set(key, entry);
     result.push(entry);
+  }
+  if (watch?.active) {
+    watch.raw = Math.min(99, Math.max(watch.raw, raw));
+    if (filtered) watch.filtered = filtered;
   }
   return result;
 }"""
@@ -129,6 +185,7 @@ _SNAPSHOT_SCRIPT = "() => (" + _STICKER_ROWS + ")()"
 # Consume only evidence from this send. An ID seen before the list recycles
 # is useful for read-only reconciliation, never proof after the row vanishes.
 _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
+  const usable = (""" + _USABLE_ID + r""");
   const old = new Set(baseline.map(row => row.key));
   const clients = new Set(baseline.map(row => row.client).filter(Boolean));
   const anchor = baseline.at(-1);
@@ -151,10 +208,25 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   // When the anchor scrolls away, a known ID can locate the new tail. Do
   // not silently drop its neighbours: a second distinct send must veto it.
   const tail = rows.slice(start);
-  const candidates = anchored || tail.some(linked) ? tail.filter(row => !row.markerOnly || row.conflict) : [];
+  const located = anchored || tail.some(linked);
+  // If the entire list was rebuilt before the first scan, follow only an
+  // explicit outgoing "sending" transition. A newly visible sent history
+  // row alone is never sufficient, even if it has the expected label.
+  if (!located && !state.id && !state.client && tail.some(row =>
+      row.self && row.exact && row.sending && !row.sent && !row.failed &&
+      (row.id ? usable(row.id) : usable(row.client)))) {
+    state.recovering = true;
+  }
+  const candidates = located || state.recovering ? tail.filter(row => !row.markerOnly || row.conflict) : [];
+  if (!located && !state.recovering && tail.some(row => row.sticker)) {
+    state.filtered = tail.some(row => row.sticker && (usable(row.id) || usable(row.client)))
+      ? 'anchor_missing' : 'anchor_no_id';
+  }
   state.last = Math.min(99, candidates.reduce((sum, row) => sum + (row.renders || 1), 0));
   state.peak = Math.max(state.peak || 0, state.last);
   const added = candidates.filter(row => !row.failed && !row.conflict);
+  if (added.some(row => state.before?.has(row.key) || (row.client && state.before?.has('local:' + row.client))))
+    return conflict('baseline_id');
   for (const row of tail) {
     if (row.conflict) return conflict(row.conflict);
     if (!row.failed && !row.markerOnly) continue;
@@ -175,7 +247,6 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
     if (new Set(added.map(r => r.client).filter(Boolean)).size > 1) return conflict('multiple_clients');
     const local = added.find(r => r.client && !r.id && r.pending);
     const remote = added.find(r => r.id);
-    const usable = id => /^[A-Za-z0-9:_-]{1,160}$/.test(id) && !/^(0+$|undefined$|null$|data-)/i.test(id);
     if (added.length !== 2 || !local || !remote || local.client !== remote.client ||
         !usable(local.client) || !usable(remote.id) || !(local.sticker || remote.sticker)) {
       return conflict('unlinked');
@@ -184,7 +255,7 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   }
   if (!row) {
     const reason = !rows.length ? 'no_outgoing_media' : anchored ? 'no_new_media' : 'list_replaced';
-    const result = includePending && !state.overlap && state.id && !rows.some(r => r.id === state.id)
+    const result = includePending && !state.overlap && !state.strict && state.id && !rows.some(r => r.id === state.id)
       ? {source:'dom', reason:'observed_id', messageId:state.id, pending:true} : false;
     return {reason, result};
   }
@@ -192,11 +263,18 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   if (state.id && row.id && state.id !== row.id) return conflict('id_changed');
   if (state.client && row.client && state.client !== row.client) return conflict('client_changed');
   // A client placeholder can acquire a server ID in place.
-  const promoted = anchored && state.client && !state.id && row.id && !row.client &&
+  const promoted = anchored && !state.recovering && state.client && !state.id && row.id && !row.client &&
     state.node && row.node === state.node;
   const correlated = promoted || (state.id && state.id === row.id) ||
                      (state.client && state.client === row.client);
   if ((state.id || state.client) && !correlated) return conflict('unlinked');
+  state.strict ||= state.recovering || added.some(r => r.image);
+  if (state.strict) {
+    if (added.some(r => !r.exact || !r.self || r.renders !== 1 ||
+        (r.client && !usable(r.client)) || !(r.id ? usable(r.id) : usable(r.client))))
+      return conflict('unlinked');
+    if (!row.pending && (!usable(row.id) || (row.hasStatus && !row.sent))) return unknown('pending_row');
+  }
   if (!overlap && !row.sticker && (state.overlap || !(state.sawSticker && correlated)))
     return unknown('no_new_media');
   if (!anchor && !overlap && !row.pending && !(state.sawPending && correlated))
@@ -212,6 +290,10 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
     return unknown('overlap');
   }
   const pending = row.pending || Boolean(state.id && !row.id);
+  // Do not hand provisional IDs to the later read-only reconciler. A
+  // recycled history entry could otherwise be mistaken for this send.
+  if (state.strict && (pending || (state.recovering && !(row.sent && state.sawPending && correlated))))
+    return unknown('pending_row');
   if (state.overlap && (pending || row.renders > 1)) return unknown('pending_row');
   return {
     key: row.key,
@@ -231,7 +313,7 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
   const rows = (""" + _STICKER_ROWS + r""");
   const match = (""" + _MATCH_STICKER + r""");
   let baseline;
-  const state = {token, active:false, states:[], peak:0, last:0};
+  const state = {token, active:false, states:[], peak:0, last:0, raw:0, before:new Set(), media:new WeakSet()};
   const note = phase => {
     if (state.states.at(-1) !== phase) {
       state.states.push(phase);
@@ -244,6 +326,7 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
     return owner.dataset.conversationId || owner.dataset.chatId || '';
   };
   const thread = scope();
+  state.thread = thread;
   const observer = new MutationObserver(changes => {
     if (changes.some(change => !change.target.closest?.(panel))) state.scan();
   });
@@ -255,7 +338,7 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
       note('conflict');
       return {reason:state.blocked,result:false};
     }
-    const verdict = match(baseline, rows(name), state, includePending);
+    const verdict = match(baseline, rows(name, state), state, includePending);
     // Wait for a second stable render. Never cache a successful verdict
     // across polls: a later failing or duplicate row must veto it.
     if (verdict.result && !verdict.result.pending) {
@@ -282,12 +365,12 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
     if (!event.isTrusted || !event.target.closest?.(panel)) return;
     document.removeEventListener('click',arm,true);
     if (scope() !== thread || !root.isConnected) return;
-    baseline = rows(name);
+    baseline = rows(name, state);
     state.active = true;
     observer.observe(root, {childList:true, subtree:true, attributes:true, attributeFilter:[
       'data-server-message-id','data-message-id','data-msg-id','data-msgid','data-client-message-id',
       'data-status','data-send-status','data-message-status','data-sticker-name','data-emoji-name',
-      'data-message-type','data-direction','data-chat-id','data-conversation-id',
+      'data-message-type','data-direction','data-chat-id','data-conversation-id','data-is-self','data-owner','data-self',
       'alt','aria-label','aria-hidden','hidden','class'
     ]});
   };
@@ -313,6 +396,10 @@ _READ_WATCH = r"""({token, includePending=false}) => {
     sticker_peak:state.peak, sticker_last:state.last, sticker_states:state.states,
     sticker_conflict:state.conflict
   };
+  if (!state.peak && state.active) {
+    diagnostics.sticker_raw = state.raw;
+    diagnostics.sticker_filter = state.filtered || (state.raw ? 'same_history' : 'unchanged');
+  }
   const reason = verdict.reason === 'overlap' ? 'ambiguous_media' : verdict.reason;
   return {...(verdict.result || {reason}), diagnostics};
 }"""

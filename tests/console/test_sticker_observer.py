@@ -34,6 +34,133 @@ async def composer(page, on_click):
 
 
 @pytest.mark.parametrize('browser_name', ['chromium', 'webkit'])
+def test_named_images_and_pending_stickers_in_replaced_lists(browser_name):
+    async def exercise():
+        async with async_playwright() as pw:
+            engine = getattr(pw, browser_name)
+            if not Path(engine.executable_path).is_file():
+                pytest.skip('local browser unavailable')
+            browser = await engine.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                for scenario, expected in [
+                    ("""list.innerHTML += row('data-message-type="image" data-message-id="wrapped"');""",
+                     'wrapped'),
+                    ("""list.innerHTML += '<div data-is-self="true" data-message-type="image" data-msg-id="named">' +
+                       '<span data-emoji-name="续火花"><img alt="表情"></span></div>';""", 'named'),
+                    ("""list.innerHTML = row('data-client-message-id="local" data-status="sending"');
+                       queueMicrotask(() => list.innerHTML =
+                         row('data-client-message-id="local" data-message-id="server" data-status="sent"'));""",
+                     'server'),
+                    ("""list.innerHTML = row('data-message-id="same" data-status="pending"');
+                       queueMicrotask(() => list.lastElementChild.dataset.status = 'sent');""", 'same'),
+                    ("""list.innerHTML = row('data-message-type="image" data-client-message-id="local" data-status="sending"');
+                       queueMicrotask(() => list.innerHTML = row('data-message-type="image" data-client-message-id="local" ' +
+                         'data-server-message-id="wrapped-ack" data-send-status="sent"'));""", 'wrapped-ack'),
+                ]:
+                    await composer(page, scenario)
+                    async def checkpoint():
+                        await page.evaluate("() => window.actions.push('checkpoint')")
+                    result = await send_douyin_sticker(page, on_submitted=checkpoint, timeout=1000)
+                    assert result.confirmed and result.message_id == expected
+                    assert result.diagnostics['sticker_states'][-1] == 'stable'
+                    assert await page.evaluate('window.actions') == ['checkpoint', 'pick', 'enter']
+                    assert await page.evaluate('!window.__sparkStickerWatch')
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+def test_replaced_and_image_rows_require_unambiguous_evidence():
+    async def exercise():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                pytest.skip('local Chromium unavailable')
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                helpers = """
+                    const image = (attrs, label) => row('data-message-type="image" ' + attrs, label);
+                    const sending = row('data-client-message-id="client" data-status="sending"');
+                    const sent = row('data-client-message-id="client" data-server-message-id="ack" data-status="sent"');
+                """
+                for scenario in [
+                    """list.innerHTML += image('data-message-id="photo"', '续火花照片');""",
+                    """list.innerHTML += image('data-message-id="picture" data-sticker-name="其他"', '续火花');""",
+                    """list.innerHTML += image('data-message-id="bad" data-emoji-name="续火花"', '其他表情');""",
+                    """list.innerHTML += image('data-message-id="00"');""",
+                    """list.innerHTML += image('data-status="sent"');""",
+                    """list.innerHTML += image('data-message-id="incoming"').replace('outgoing', 'incoming');""",
+                    """list.innerHTML += image('data-message-id="other-chat" data-chat-id="another"');""",
+                    """list.innerHTML += image('data-message-id="failed" data-status="failed"');""",
+                    """list.innerHTML += image('data-message-id="cancel" data-status="cancelled"');""",
+                    """list.innerHTML += image('data-message-id="hidden"').replace('<img', '<img hidden');""",
+                    """list.innerHTML += image('data-message-id="history"');""",
+                    """list.innerHTML += image('data-message-id="dubious"').replace('<img', '<img aria-label="其他"');""",
+                    """list.innerHTML += row('data-message-type="video" data-message-id="preview"');""",
+                    """list.innerHTML += row('data-message-type="text" data-message-id="text"');""",
+                    """list.innerHTML += image('data-message-id="a"') + image('data-message-id="b"');""",
+                    """list.innerHTML = sent;""",
+                    """list.innerHTML = sending; queueMicrotask(() => list.innerHTML = sent.replace('client"','other"'));""",
+                    """list.innerHTML = sending; queueMicrotask(() => list.innerHTML = sent.replace('sent','failed'));""",
+                    """list.innerHTML = sending; queueMicrotask(() => list.innerHTML = sent.replace('data-status="sent"', ''));""",
+                    """list.innerHTML = sending; queueMicrotask(() => list.innerHTML = sent.replace('续火花','其他表情'));""",
+                    """list.innerHTML = sending; queueMicrotask(() => list.innerHTML = sent + row('data-message-id="b"'));""",
+                    """list.innerHTML = row('data-message-id="pending" data-status="sending"');""",
+                    """list.innerHTML = row('data-message-id="gone" data-status="sending"');
+                       queueMicrotask(() => list.replaceChildren());""",
+                    """list.innerHTML = sending; queueMicrotask(() => {
+                       list.innerHTML = sent; document.getElementById('sub-app').dataset.chatId = 'another';
+                    });""",
+                ]:
+                    await composer(page, helpers + scenario)
+                    await page.evaluate("""() => {
+                        document.getElementById('sub-app').dataset.chatId = 'current';
+                        document.getElementById('history').insertAdjacentHTML('beforeend',
+                          '<div class="outgoing" data-message-id="history"></div>');
+                    }""")
+                    with pytest.raises(NativeStickerSubmissionError):
+                        await send_douyin_sticker(page, timeout=340)
+                    assert await page.evaluate('window.actions') == ['pick', 'enter']
+                    assert await page.evaluate('!window.__sparkStickerWatch')
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+def test_filtered_media_reports_only_structural_evidence():
+    async def exercise():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                pytest.skip('local Chromium unavailable')
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                for scenario, raw, reason in [
+                    ("list.style.paddingTop = '120px';", 0, 'unchanged'),
+                    ("""list.innerHTML = row('data-message-id="private"');""", 1, 'anchor_missing'),
+                    ("""list.innerHTML = row('');""", 1, 'anchor_no_id'),
+                    ("""list.insertAdjacentHTML('beforeend',row('data-message-type="image"'));""", 1, 'image_no_id'),
+                    ("""list.insertAdjacentHTML('beforeend',
+                        row('data-message-type="image" data-message-id="private"', 'private photo'));""", 1, 'image'),
+                    ("""list.insertAdjacentHTML('beforeend',
+                        row('data-message-id="private"').replace('outgoing','incoming'));""", 1, 'direction'),
+                ]:
+                    await composer(page, scenario)
+                    with pytest.raises(NativeStickerSubmissionError) as caught:
+                        await send_douyin_sticker(page, timeout=320)
+                    facts = caught.value.diagnostics
+                    assert facts['sticker_peak'] == 0
+                    assert facts['sticker_raw'] == raw
+                    assert facts['sticker_filter'] == reason
+                    assert 'private' not in str(facts)
+                    assert await page.evaluate('window.actions') == ['pick', 'enter']
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('browser_name', ['chromium', 'webkit'])
 def test_transient_receipt_during_rerender(browser_name):
     async def exercise():
         async with async_playwright() as pw:

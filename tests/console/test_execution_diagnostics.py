@@ -34,3 +34,21 @@ def test_sticker_diagnostics_fit_event_detail_and_exclude_private_values():
                         'no_outgoing_media': True, 'pending_row': True})
     assert len(oversized) <= 240 and decode(oversized)['sticker_conflict'] == 'multiple_clients'
     assert decode(encode({'sticker_peak': -1, 'sticker_last': 0})) == {'sticker_last': 0}
+
+
+def test_zero_candidate_diagnostics_keep_existing_flags_and_exclude_identifiers():
+    facts = {
+        'sticker_peak': 0, 'sticker_last': 0, 'sticker_states': ['waiting'],
+        'list_replaced': True, 'dom_ready': True, 'editor': True, 'password': False,
+        'challenge': False, 'sticker_raw': 99, 'sticker_filter': 'anchor_missing',
+    }
+    encoded = encode({**facts, 'client': 'private', 'messageId': 'private'})
+    assert len(encoded) <= 240 and 'private' not in encoded
+    assert decode(encoded) == facts
+    for value in (-1, 100, 'private', True, {}, []):
+        assert decode(encode({'sticker_raw': value, 'sticker_filter': value})) == {}
+    crowded = {**facts, 'sticker_states': ['overlap', 'settling', 'pending', 'conflict'],
+               'sticker_conflict': 'multiple_clients'}
+    compact = decode(encode(crowded))
+    assert compact['challenge'] is False and compact['password'] is False
+    assert compact['sticker_conflict'] == 'multiple_clients'

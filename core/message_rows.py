@@ -27,5 +27,11 @@ ROW_EVIDENCE = r"""(node, root, content = node) => {
   const flags = marker + ' ' + status;
   const failed = /(^|[\s_-])(failed|failure|error|rejected)([\s_-]|$)/.test(flags);
   const pending = /(^|[\s_-])(sending|pending|uploading|queued)([\s_-]|$)/.test(flags);
-  return {id, client, failed, pending: pending || Boolean(client && !id)};
+  // Recovery after a list replacement needs stronger evidence than placement
+  // on the right, or a client ID that has not received a server ID yet.
+  const self = /(^|[\s_-])(outgoing|mine|self|from-me)([\s_-]|$)/.test(marker);
+  const sending = /(^|\s)(sending|pending|uploading|queued)(\s|$)/.test(status);
+  const sent = /(^|\s)(sent|delivered|read)(\s|$)/.test(status);
+  return {id, client, failed, pending: pending || Boolean(client && !id),
+          self, sending, sent, hasStatus:Boolean(status.trim())};
 }""".replace("__KEYS__", str(list(MESSAGE_ID_ATTRIBUTES)))

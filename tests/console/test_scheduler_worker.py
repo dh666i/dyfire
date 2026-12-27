@@ -984,8 +984,10 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                 self.skipTest("local Chromium unavailable")
             browser = await pw.chromium.launch(headless=True)
             try:
-                for conflict in (False, True):
-                    with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as folder, ExitStack() as cleanup:
+                for mode in ('overlap', 'conflict', 'recovered', 'history'):
+                    conflict = mode == 'conflict'
+                    unconfirmed = mode in ('conflict', 'history')
+                    with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, ExitStack() as cleanup:
                         now = datetime.now(timezone.utc)
                         settings = self._settings(Path(folder))
                         engine = create_engine(settings.database_url)
@@ -1001,10 +1003,15 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                         page = await browser.new_page(offline=True)
                         local = 'data-message-id="second-id"' if conflict else 'data-client-message-id="local-a"'
                         await composer(page, """
-                            const sent = row('data-client-message-id="local-a" data-message-id="platform-a"');
-                            list.innerHTML = old + row('""" + local + """ data-status="sending"') + sent;
+                            const sent = row('data-client-message-id="local-a" data-message-id="platform-a" data-status="sent"');
+                            const pending = row('""" + local + """ data-status="sending"');
+                        """ + {
+                            'recovered': 'list.innerHTML = pending; queueMicrotask(() => list.innerHTML = sent);',
+                            'history': 'list.innerHTML = sent;',
+                        }.get(mode, """
+                            list.innerHTML = old + pending + sent;
                             setTimeout(() => list.innerHTML = old + sent, 90);
-                        """)
+                        """))
 
                         async def send(*args, **kwargs):
                             kwargs['timeout'] = 1000
@@ -1020,7 +1027,7 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                         cleanup.enter_context(patch('spark_console.executor.send_douyin_sticker', send))
                         worker = Worker(settings, engine, executor=executor, started_at=now-timedelta(minutes=1))
                         result = await worker.run_once(now)
-                        self.assertEqual('submitted_unconfirmed' if conflict else 'success', result.status)
+                        self.assertEqual('submitted_unconfirmed' if unconfirmed else 'success', result.status)
                         self.assertIsNone(result.retry_after)
                         self.assertEqual(['pick', 'enter'], await page.evaluate('window.actions'))
                         with Session(engine) as db:
@@ -1028,18 +1035,29 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIsNotNone(run.submitted_at)
                             self.assertEqual(1, run.attempt)
                             self.assertIsNone(db.scalar(select(TaskProbe)))
-                            self.assertEqual(conflict, run.receipt_json is None)
+                            self.assertEqual(unconfirmed, run.receipt_json is None)
                             report = bundle(db, run)
                             self.assertEqual(1, len(report['structure']))
                             facts = report['structure'][0]
-                            self.assertEqual(2, facts['sticker_peak'])
-                            self.assertEqual('multiple_ids' if conflict else 'same_client', facts['sticker_conflict'])
-                            self.assertEqual('conflict' if conflict else 'stable', facts['sticker_states'][-1])
+                            if mode == 'history':
+                                self.assertEqual(0, facts['sticker_peak'])
+                                self.assertEqual(1, facts['sticker_raw'])
+                                self.assertEqual('anchor_missing', facts['sticker_filter'])
+                                self.assertTrue(facts['list_replaced'])
+                                self.assertFalse(facts['challenge'])
+                            elif mode == 'recovered':
+                                self.assertEqual(1, facts['sticker_peak'])
+                                self.assertIn('pending', facts['sticker_states'])
+                            else:
+                                self.assertEqual(2, facts['sticker_peak'])
+                                self.assertEqual('multiple_ids' if conflict else 'same_client', facts['sticker_conflict'])
+                            final = {'history': 'waiting', 'conflict': 'conflict'}.get(mode, 'stable')
+                            self.assertEqual(final, facts['sticker_states'][-1])
                             self.assertNotIn('platform-a', str(report))
                             self.assertNotIn('local-a', str(report))
                             if conflict:
                                 self.assertTrue(facts['ambiguous_media'])
-                            else:
+                            elif not unconfirmed:
                                 self.assertIn('platform-a', run.receipt_json)
                         await page.close()
             finally:
