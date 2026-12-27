@@ -34,6 +34,77 @@ async def composer(page, on_click):
 
 
 @pytest.mark.parametrize('browser_name', ['chromium', 'webkit'])
+def test_sticker_identity_survives_unclassified_media_but_never_a_competing_send(browser_name):
+    """Compare outcomes which previously produced identical multiple_ids diagnostics."""
+    async def exercise():
+        async with async_playwright() as pw:
+            engine = getattr(pw, browser_name)
+            if not Path(engine.executable_path).is_file():
+                pytest.skip('local browser unavailable')
+            browser = await engine.launch(headless=True)
+            try:
+                page = await browser.new_page(offline=True)
+                requests = []
+                page.on('request', lambda _: requests.append(True))
+                setup = """
+                    const sent = row('data-server-message-id="receipt" data-client-message-id="local" data-status="sent"');
+                    const sending = row('data-client-message-id="local" data-status="sending"');
+                    const other = row('data-message-id="other" data-status="sent"');
+                    const generic = n => Array.from({length:n}, (_,i) =>
+                      row('data-message-id="media-'+i+'"','')).join('');
+                    const later = html => setTimeout(() => { list.innerHTML=html; },40);
+                """
+                for scenario, peak in [
+                    ('list.innerHTML=old+generic(1)+sent; later(old+sent)', 2),
+                    ('list.innerHTML=old+generic(2)+sent', 3),
+                    ('list.innerHTML=old+generic(3); later(old+generic(3)+sent)', 4),
+                    ('list.innerHTML=old+generic(4)+sending; later(old+generic(4)+sent)', 5),
+                    ('list.innerHTML=old+sent+generic(1); later(old+sent)', 2),
+                ]:
+                    await composer(page, setup + scenario)
+                    await page.add_style_tag(content='#history img {width:48px;height:48px}')
+                    async def checkpoint():
+                        await page.evaluate("() => window.actions.push('checkpoint')")
+                    result = await send_douyin_sticker(page, on_submitted=checkpoint, timeout=1600)
+                    assert result.confirmed and result.message_id == 'receipt', scenario
+                    assert result.diagnostics['sticker_peak'] == peak
+                    assert result.diagnostics['sticker_exact'] == 1
+                    assert result.diagnostics['sticker_states'][-1] == 'stable'
+                    assert await page.evaluate('window.actions') == ['checkpoint', 'pick', 'enter']
+                    assert await page.evaluate('!window.__sparkStickerWatch')
+                for scenario, exact in [
+                    ('list.innerHTML=old+generic(2)', 0),
+                    ('list.innerHTML=old+sent+other; later(old+sent)', 2),
+                    ('list.innerHTML=old+generic(1)+sent; later(old+other+sent)', 2),
+                    ('list.innerHTML=old+generic(1)+sent; later(old+other)', 1),
+                    ('list.innerHTML=old+sent+generic(2)', 1),
+                    ('list.innerHTML=old+generic(1)+sent.replace(\'data-status="sent"\',\'\')', 1),
+                    ('list.innerHTML=old+generic(1)+sent.replace("sent","failed")', 1),
+                    ('list.innerHTML=old+generic(1)+sent.replace("sent","sending")', 1),
+                    ('list.innerHTML=old+generic(1)+sending; later(old+sent.replace("local","wrong"))', 1),
+                    ('list.innerHTML=old+generic(1)+sent; later(old+sent.replace("sent","failed"))', 1),
+                    ('list.innerHTML=old+generic(1)+sent; later(old+sent.replace("receipt","other"))', 1),
+                ]:
+                    await composer(page, setup + scenario)
+                    await page.add_style_tag(content='#history img {width:48px;height:48px}')
+                    with pytest.raises(NativeStickerSubmissionError) as caught:
+                        await send_douyin_sticker(page, timeout=520)
+                    facts = caught.value.diagnostics
+                    assert facts['sticker_exact'] == exact, (scenario, facts)
+                    if exact == 2:
+                        assert facts['sticker_conflict'] == 'multiple_ids'
+                    if exact == 0:
+                        assert facts.get('sticker_conflict') is None
+                    assert 'receipt' not in str(facts) and 'local' not in str(facts)
+                    assert await page.evaluate('window.actions') == ['pick', 'enter']
+                    assert await page.evaluate('!window.__sparkStickerWatch')
+                assert not requests
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('browser_name', ['chromium', 'webkit'])
 def test_named_images_and_pending_stickers_in_replaced_lists(browser_name):
     async def exercise():
         async with async_playwright() as pw:

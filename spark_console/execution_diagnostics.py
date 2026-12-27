@@ -46,7 +46,7 @@ def sticker_diagnostics(value):
     if not isinstance(value, dict):
         return {}
     result = {}
-    for key in ('sticker_peak', 'sticker_last'):
+    for key in ('sticker_peak', 'sticker_last', 'sticker_exact'):
         count = value.get(key)
         if type(count) is int and 0 <= count <= 99:
             result[key] = count
@@ -77,7 +77,7 @@ def encode(value):
         if type(value.get(key)) is bool:
             data[key] = value[key]
     # Drop optional pre-filter telemetry first if an event is crowded.
-    for key in ('sticker_raw', 'sticker_filter'):
+    for key in ('sticker_exact', 'sticker_raw', 'sticker_filter'):
         if key in data:
             data[key] = data.pop(key)
     encoded = json.dumps(data, separators=(',', ':'))

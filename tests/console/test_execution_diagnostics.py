@@ -52,3 +52,14 @@ def test_zero_candidate_diagnostics_keep_existing_flags_and_exclude_identifiers(
     compact = decode(encode(crowded))
     assert compact['challenge'] is False and compact['password'] is False
     assert compact['sticker_conflict'] == 'multiple_clients'
+
+
+def test_classified_sticker_counts_are_bounded_and_fit_conflict_events():
+    facts = dict(sticker_peak=5, sticker_last=5, sticker_exact=2, sticker_conflict='multiple_ids',
+                 sticker_states=['waiting', 'conflict'], ambiguous_media=True,
+                 dom_ready=True, editor=True, password=False, challenge=False)
+    encoded = encode(dict(facts, message_id='private', target='private'))
+    assert len(encoded) <= 240 and 'private' not in encoded and decode(encoded) == facts
+    for invalid in [True, 1.5, 'private', [], {}, -1, 100]:
+        assert decode(encode({'sticker_exact':invalid})) == {}
+    assert decode(encode({'sticker_exact':0})) == {'sticker_exact':0}

@@ -163,7 +163,8 @@ _STICKER_ROWS = r"""(name = '续火花', watch = null) => {
       // Conflicting renders must never promote a pending or failed bubble.
       previous.renders += 1;
       if (client && previous.client && previous.client !== client) previous.conflict = 'multiple_clients';
-      if (previous.markerOnly !== markerOnly) previous.conflict = 'content_changed';
+      if (previous.markerOnly !== markerOnly || previous.sticker !== sticker)
+        previous.conflict = 'content_changed';
       previous.failed ||= failed;
       previous.pending ||= pending;
       previous.client ||= client;
@@ -224,7 +225,14 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   }
   state.last = Math.min(99, candidates.reduce((sum, row) => sum + (row.renders || 1), 0));
   state.peak = Math.max(state.peak || 0, state.last);
-  const added = candidates.filter(row => !row.failed && !row.conflict);
+  // Count distinct exact matches separately from media renders. A chat
+  // redraw can introduce several unlabelled images with different IDs.
+  // They cannot establish competing sends until we see content or status.
+  state.exact = Math.max(state.exact || 0, Math.min(99, candidates.filter(row => row.exact).length));
+  const passive = row => !row.sticker && !row.markerOnly && !row.conflict && !row.failed &&
+    !row.pending && !row.hasStatus && !row.client && usable(row.id) && row.renders === 1 && !linked(row);
+  const added = candidates.filter(row => !row.failed && !row.conflict && !passive(row));
+  if (candidates.length > 1 && candidates.some(passive)) state.mixed = true;
   if (added.some(row => state.before?.has(row.key) || (row.client && state.before?.has('local:' + row.client))))
     return conflict('baseline_id');
   for (const row of tail) {
@@ -255,11 +263,14 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   }
   if (!row) {
     const reason = !rows.length ? 'no_outgoing_media' : anchored ? 'no_new_media' : 'list_replaced';
-    const result = includePending && !state.overlap && !state.strict && state.id && !rows.some(r => r.id === state.id)
+    const result = includePending && !state.overlap && !state.strict && !state.mixed &&
+      state.id && !rows.some(r => r.id === state.id)
       ? {source:'dom', reason:'observed_id', messageId:state.id, pending:true} : false;
     return {reason, result};
   }
-  if (added.at(-1) !== rows.at(-1)) return conflict('tail_changed');
+  const trailing = added.at(-1) !== rows.at(-1);
+  if (trailing && !rows.slice(rows.lastIndexOf(added.at(-1)) + 1).every(passive))
+    return conflict('tail_changed');
   if (state.id && row.id && state.id !== row.id) return conflict('id_changed');
   if (state.client && row.client && state.client !== row.client) return conflict('client_changed');
   // A client placeholder can acquire a server ID in place.
@@ -268,12 +279,12 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   const correlated = promoted || (state.id && state.id === row.id) ||
                      (state.client && state.client === row.client);
   if ((state.id || state.client) && !correlated) return conflict('unlinked');
-  state.strict ||= state.recovering || added.some(r => r.image);
+  state.strict ||= state.mixed || state.recovering || added.some(r => r.image);
   if (state.strict) {
     if (added.some(r => !r.exact || !r.self || r.renders !== 1 ||
         (r.client && !usable(r.client)) || !(r.id ? usable(r.id) : usable(r.client))))
       return conflict('unlinked');
-    if (!row.pending && (!usable(row.id) || (row.hasStatus && !row.sent))) return unknown('pending_row');
+    if (!row.pending && !usable(row.id)) return unknown('pending_row');
   }
   if (!overlap && !row.sticker && (state.overlap || !(state.sawSticker && correlated)))
     return unknown('no_new_media');
@@ -290,6 +301,13 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
     return unknown('overlap');
   }
   const pending = row.pending || Boolean(state.id && !row.id);
+  // Pin identity even while a later unclassified image is visible. A
+  // different matching sticker in a subsequent frame must still veto it.
+  // With mixed media only a stable, explicitly sent, correlated tail
+  // qualifies. Never save a speculative ID for delayed reconciliation.
+  if (trailing || (state.strict && row.hasStatus && !row.sent) ||
+      (state.mixed && !(row.sent && (usable(row.client) || (state.sawPending && correlated)))))
+    return unknown('pending_row');
   // Do not hand provisional IDs to the later read-only reconciler. A
   // recycled history entry could otherwise be mistaken for this send.
   if (state.strict && (pending || (state.recovering && !(row.sent && state.sawPending && correlated))))
@@ -347,7 +365,7 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
         state.visible = key;
         state.since = performance.now();
       }
-      if (performance.now() - state.since < 100) {
+      if (performance.now() - state.since < (state.mixed ? 300 : 100)) {
         verdict.result = false;
         verdict.reason = 'pending_row';
       }
@@ -396,6 +414,7 @@ _READ_WATCH = r"""({token, includePending=false}) => {
     sticker_peak:state.peak, sticker_last:state.last, sticker_states:state.states,
     sticker_conflict:state.conflict
   };
+  if (state.peak) diagnostics.sticker_exact = state.exact;
   if (!state.peak && state.active) {
     diagnostics.sticker_raw = state.raw;
     diagnostics.sticker_filter = state.filtered || (state.raw ? 'same_history' : 'unchanged');

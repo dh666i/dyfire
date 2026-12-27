@@ -984,9 +984,9 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                 self.skipTest("local Chromium unavailable")
             browser = await pw.chromium.launch(headless=True)
             try:
-                for mode in ('overlap', 'conflict', 'recovered', 'history'):
+                for mode in ('overlap', 'conflict', 'recovered', 'history', 'mixed', 'generic'):
                     conflict = mode == 'conflict'
-                    unconfirmed = mode in ('conflict', 'history')
+                    unconfirmed = mode in ('conflict', 'history', 'generic')
                     with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, ExitStack() as cleanup:
                         now = datetime.now(timezone.utc)
                         settings = self._settings(Path(folder))
@@ -1004,10 +1004,13 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                         local = 'data-message-id="second-id"' if conflict else 'data-client-message-id="local-a"'
                         await composer(page, """
                             const sent = row('data-client-message-id="local-a" data-message-id="platform-a" data-status="sent"');
+                            const images = row('data-message-id="photo-a"', '') + row('data-message-id="photo-b"', '');
                             const pending = row('""" + local + """ data-status="sending"');
                         """ + {
                             'recovered': 'list.innerHTML = pending; queueMicrotask(() => list.innerHTML = sent);',
                             'history': 'list.innerHTML = sent;',
+                            'mixed': 'list.innerHTML=old+images+sent; setTimeout(()=>list.innerHTML=old+sent,40);',
+                            'generic': 'list.innerHTML=old+images;',
                         }.get(mode, """
                             list.innerHTML = old + pending + sent;
                             setTimeout(() => list.innerHTML = old + sent, 90);
@@ -1048,10 +1051,17 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                             elif mode == 'recovered':
                                 self.assertEqual(1, facts['sticker_peak'])
                                 self.assertIn('pending', facts['sticker_states'])
+                            elif mode in ('mixed', 'generic'):
+                                self.assertEqual(3 if mode == 'mixed' else 2, facts['sticker_peak'])
+                                self.assertEqual(1 if mode == 'mixed' else 0, facts['sticker_exact'])
+                                self.assertNotIn('sticker_conflict', facts)
+                                self.assertNotIn('photo-a', str(report))
+                                if mode == 'generic':
+                                    self.assertTrue(facts['no_new_media'])
                             else:
                                 self.assertEqual(2, facts['sticker_peak'])
                                 self.assertEqual('multiple_ids' if conflict else 'same_client', facts['sticker_conflict'])
-                            final = {'history': 'waiting', 'conflict': 'conflict'}.get(mode, 'stable')
+                            final = {'history': 'waiting', 'generic': 'waiting', 'conflict': 'conflict'}.get(mode, 'stable')
                             self.assertEqual(final, facts['sticker_states'][-1])
                             self.assertNotIn('platform-a', str(report))
                             self.assertNotIn('local-a', str(report))
