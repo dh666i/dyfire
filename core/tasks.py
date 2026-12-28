@@ -688,7 +688,8 @@ def _decode_protobuf_string(value: object) -> str:
         raise _ProtobufDecodeError("string field was not utf-8") from error
 
 
-def _parse_douyin_send_request(payload: object, message: str) -> str | None:
+def _send_request_content(payload: object) -> tuple[str, str] | None:
+    """Read the known web composer envelope without inferring content type."""
     if not isinstance(payload, bytes) or not payload:
         return None
     try:
@@ -706,7 +707,15 @@ def _parse_douyin_send_request(payload: object, message: str) -> str | None:
         ).strip()
     except _ProtobufDecodeError:
         return None
-    if not client_message_id or not _payload_contains_exact_message(content, message):
+    return (content, client_message_id) if client_message_id else None
+
+
+def _parse_douyin_send_request(payload: object, message: str) -> str | None:
+    request = _send_request_content(payload)
+    if not request:
+        return None
+    content, client_message_id = request
+    if not _payload_contains_exact_message(content, message):
         return None
     return client_message_id
 

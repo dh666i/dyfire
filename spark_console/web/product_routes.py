@@ -3,6 +3,7 @@ from fastapi import APIRouter, Request, Form, HTTPException
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select, delete, func
 from spark_console.db import session_scope
+from spark_console.run_events import owner_checked
 from spark_console.models import User, DouyinAccount, SparkTask, TaskRun, WebSession, AuditEvent, SubscriptionGrant
 from spark_console.services.account_health import views as health_views
 from spark_console.services.audits import AuditService
@@ -105,7 +106,7 @@ def build_product_router(engine,auth,page):
                 DouyinAccount.validation_state.in_(['temporary','verification','invalid']),
             ).order_by(DouyinAccount.updated_at.desc(), DouyinAccount.id)
                 .limit(PRODUCT_ACCOUNT_PAGE_SIZE)).all()
-            runs=db.execute(select(TaskRun,SparkTask).join(SparkTask).where(SparkTask.owner_user_id==user.id,TaskRun.status.in_(['failed','submitted_unconfirmed']),TaskRun.scheduled_for>=datetime.now(timezone.utc)-timedelta(days=7)).order_by(TaskRun.scheduled_for.desc()).limit(50)).all()
+            runs=db.execute(select(TaskRun,SparkTask).join(SparkTask).where(SparkTask.owner_user_id==user.id,~owner_checked(),TaskRun.status.in_(['failed','submitted_unconfirmed']),TaskRun.scheduled_for>=datetime.now(timezone.utc)-timedelta(days=7)).order_by(TaskRun.scheduled_for.desc()).limit(50)).all()
             return page(request,'attention.html',title='待处理事项',accounts=accounts,account_health=health_views(db,accounts),runs=runs,inbox=notifications(request,db,user.id),**context)
 
     @router.get('/account-center')

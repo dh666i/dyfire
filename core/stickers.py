@@ -60,6 +60,7 @@ class NativeStickerSendResult:
     reason: str = ""
     message_id: str | None = None
     diagnostics: dict = field(default_factory=dict, repr=False, compare=False)
+    source: str = "native_sticker"
 
 
 # DOM layout changes (including an opening/closing picker) are not receipts.
@@ -77,6 +78,10 @@ _STICKER_ROWS = r"""(name = '续火花', watch = null) => {
   const skip = '[contenteditable="true"],textarea,[class*="chat-input-"],[class*="messageEditor"],[class*="emojiPanel" i],[class*="stickerPanel" i],[class*="avatar" i],[role="dialog"]';
   const seen = new Set(), result = [], unique = new Map();
   let raw = 0, filtered = '';
+  // Count peaks per scan, not polling iterations. Persist no label, ID or URL.
+  const counts = {};
+  const count = key => { counts[key] = Math.min(99, (counts[key] || 0) + 1); };
+  const reject = reason => { filtered = reason; count(reason); };
   // A prepended historical sticker must not make an old anonymous tail look new.
   // Weak keys track DOM identity only for the lifetime of the current document.
   const anonymous = window.__sparkStickerNodes ||= {
@@ -104,7 +109,7 @@ _STICKER_ROWS = r"""(name = '续火花', watch = null) => {
     if (fresh) raw++;
     const node = item.closest(ids) || item.closest(bubbles);
     if (!node || !root.contains(node) || !node.getClientRects().length) {
-      if (fresh) filtered = 'no_row';
+      if (fresh) reject('no_row');
       continue;
     }
     if (seen.has(node)) continue;
@@ -112,24 +117,24 @@ _STICKER_ROWS = r"""(name = '续火花', watch = null) => {
     const picture = item.matches('img,[role="img"]') ? item : item.querySelector('img[alt],[role="img"][aria-label]');
     const body = picture || item;
     if (!text && body.closest('[data-message-type="video"],[data-message-type="text"]')) {
-      if (fresh) filtered = 'other_type';
+      if (fresh) reject('other_type');
       continue;
     }
     if (!text && (body.closest('[hidden],[aria-hidden="true"]') || !body.getClientRects().length)) {
-      if (fresh) filtered = 'hidden';
+      if (fresh) reject('hidden');
       continue;
     }
     if (watch?.thread) {
       const owner = item.closest('[data-conversation-id],[data-chat-id]');
       const thread = owner?.dataset.conversationId || owner?.dataset.chatId;
       if (thread && thread !== watch.thread) {
-        if (fresh) filtered = 'other_chat';
+        if (fresh) reject('other_chat');
         continue;
       }
     }
     const row = evidence(node, root, item);
     if (!row) {
-      if (fresh) filtered = 'direction';
+      if (fresh) reject('direction');
       continue;
     }
     const {id, client, failed, pending} = row;
@@ -138,23 +143,50 @@ _STICKER_ROWS = r"""(name = '续火花', watch = null) => {
     const declared = named?.dataset.stickerName || named?.dataset.emojiName;
     const label = picture?.alt || picture?.getAttribute('aria-label') || '';
     const generic = value => ['表情','表情包','贴纸'].includes(value);
-    const labels = [named?.dataset.stickerName, named?.dataset.emojiName, picture?.alt,
+    const neutral = value => generic(value) || ['动态图','[表情]','[动画表情]'].includes(value);
+    const target = value => value === name || value === '[' + name + ']';
+    const direct = [named?.dataset.stickerName, named?.dataset.emojiName, picture?.alt,
                     picture?.getAttribute('aria-label')].filter(Boolean).map(value => value.trim());
-    const exact = !text && labels.includes(name) && labels.every(value => value === name || generic(value));
+    const wrappers = [];
+    // Only the path from this picture to its own message can name it.
+    if (!text) for (let p = body; p && node.contains(p); p = p.parentElement) {
+      for (const value of [p.title, p.getAttribute('aria-label')]) {
+        if (value?.trim()) wrappers.push(value.trim());
+      }
+      if (p === node) break;
+    }
+    const labels = [...direct, ...wrappers];
+    const asset = !text && Boolean(watch?.asset && picture?.complete && picture.naturalWidth &&
+      picture.currentSrc === watch.asset);
+    const exact = !text && (asset || labels.some(target)) && labels.every(v => target(v) || neutral(v));
+    const enriched = exact && !(direct.includes(name) && direct.every(v => v === name || generic(v)));
+    const mismatch = !text && labels.some(v => !target(v) && !neutral(v));
+    if (fresh) {
+      if (asset) count('asset');
+      if (row.self) count('self');
+      if (usable(id)) count('server');
+      if (usable(client)) count('client');
+      if (row.sent) count('sent');
+      if (row.sending) count('sending');
+      if (row.failed) count('failed');
+      if (wrappers.some(target)) count('wrapper');
+      if (direct.some(target)) count('label');
+      if (direct.some(neutral)) count('generic');
+      if (mismatch) count('mismatch');
+    }
     const image = !text && Boolean(body.closest('[data-message-type="image"]'));
     // Image is a generic transport type. Only an exact, self-authored
     // sticker with a real identity can use this path. Retain other IDs as
     // vetoes if a pending bubble later resolves into a photo.
     const excluded = image && !(exact && row.self && (id ? usable(id) : usable(client)));
-    if (fresh && excluded) filtered = !exact ? 'image' : !row.self ? 'direction' : 'image_no_id';
+    if (fresh && excluded) reject(!exact ? 'image' : !row.self ? 'direction' : 'image_no_id');
     // Keep other named stickers as non-receipts. Their IDs must still veto
     // a previously observed placeholder that resolves to different content.
-    const markerOnly = text || excluded || Boolean((declared && declared.trim() !== name) ||
-        (label && !label.includes(name) && !declared && !generic(label.trim())));
-    const sticker = !markerOnly && Boolean(item.closest('[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i]') ||
-                    [label, declared, item.title, item.getAttribute('aria-label'),
-                     node.getAttribute('aria-label')].some(value => value?.includes(name)));
-    if (fresh && !sticker && !excluded) filtered = 'not_sticker';
+    const markerOnly = text || excluded || mismatch || (!exact && Boolean(
+        (declared && declared.trim() !== name) || (label && !declared && !generic(label.trim()))));
+    const sticker = !markerOnly && (exact ||
+      Boolean(item.closest('[data-sticker],[data-emoji],[data-message-type="sticker"],[class*="sticker" i]')));
+    if (fresh && !sticker && !excluded) reject('not_sticker');
     if (!id && !client && !sticker) continue;
     const key = id ? 'id:'+id : client ? 'local:'+client : nodeKey(node);
     seen.add(node);
@@ -171,12 +203,14 @@ _STICKER_ROWS = r"""(name = '续火花', watch = null) => {
       continue;
     }
     const entry = {key, node: nodeKey(node), id: id || null, client, failed, pending, markerOnly, sticker,
-                   exact, image, self:row.self, sending:row.sending, sent:row.sent,
+                   exact, enriched, mismatch, image, self:row.self, sending:row.sending, sent:row.sent,
                    hasStatus:row.hasStatus, renders:1};
     if (id || client) unique.set(key, entry);
     result.push(entry);
   }
   if (watch?.active) {
+    for (const [reason, n] of Object.entries(counts))
+      watch.stats[reason] = Math.max(watch.stats[reason] || 0, n);
     watch.raw = Math.min(99, Math.max(watch.raw, raw));
     if (filtered) watch.filtered = filtered;
   }
@@ -279,7 +313,8 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   const correlated = promoted || (state.id && state.id === row.id) ||
                      (state.client && state.client === row.client);
   if ((state.id || state.client) && !correlated) return conflict('unlinked');
-  state.strict ||= state.mixed || state.recovering || added.some(r => r.image);
+  state.enriched ||= added.some(r => r.enriched);
+  state.strict ||= state.enriched || state.mixed || state.recovering || added.some(r => r.image);
   if (state.strict) {
     if (added.some(r => !r.exact || !r.self || r.renders !== 1 ||
         (r.client && !usable(r.client)) || !(r.id ? usable(r.id) : usable(r.client))))
@@ -305,7 +340,7 @@ _MATCH_STICKER = r"""(baseline, rows, state, includePending = false) => {
   // different matching sticker in a subsequent frame must still veto it.
   // With mixed media only a stable, explicitly sent, correlated tail
   // qualifies. Never save a speculative ID for delayed reconciliation.
-  if (trailing || (state.strict && row.hasStatus && !row.sent) ||
+  if (trailing || (state.enriched && !row.sent) || (state.strict && row.hasStatus && !row.sent) ||
       (state.mixed && !(row.sent && (usable(row.client) || (state.sawPending && correlated)))))
     return unknown('pending_row');
   // Do not hand provisional IDs to the later read-only reconciler. A
@@ -331,7 +366,7 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
   const rows = (""" + _STICKER_ROWS + r""");
   const match = (""" + _MATCH_STICKER + r""");
   let baseline;
-  const state = {token, active:false, states:[], peak:0, last:0, raw:0, before:new Set(), media:new WeakSet()};
+  const state = {token, active:false, states:[], peak:0, last:0, raw:0, stats:{}, before:new Set(), media:new WeakSet()};
   const note = phase => {
     if (state.states.at(-1) !== phase) {
       state.states.push(phase);
@@ -356,7 +391,9 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
       note('conflict');
       return {reason:state.blocked,result:false};
     }
-    const verdict = match(baseline, rows(name, state), state, includePending);
+    const current = rows(name, state);
+    state.current = current;
+    const verdict = match(baseline, current, state, includePending);
     // Wait for a second stable render. Never cache a successful verdict
     // across polls: a later failing or duplicate row must veto it.
     if (verdict.result && !verdict.result.pending) {
@@ -383,13 +420,29 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
     if (!event.isTrusted || !event.target.closest?.(panel)) return;
     document.removeEventListener('click',arm,true);
     if (scope() !== thread || !root.isConnected) return;
+    state.clickedAt = Date.now();
+    // A single fully loaded, uniquely named picker image can identify the
+    // same sticker when its outgoing alt is generic. Keep the URL in this
+    // page only. Shared placeholders and unrelated photos never qualify.
+    const picker = event.target.closest(panel);
+    for (let p = event.target; p && p !== picker; p = p.parentElement) {
+      if (![p.title, p.alt, p.getAttribute('aria-label'), p.dataset.stickerName,
+            p.dataset.emojiName].includes(name)) continue;
+      const images = p.matches('img') ? [p] : p.querySelectorAll('img');
+      const image = images[0];
+      if (images.length === 1 && image.complete && image.naturalWidth >= 24 &&
+          image.currentSrc.startsWith('https://') &&
+          [...picker.querySelectorAll('img')].filter(other => other.currentSrc === image.currentSrc).length === 1)
+        state.asset = image.currentSrc;
+      break;
+    }
     baseline = rows(name, state);
     state.active = true;
     observer.observe(root, {childList:true, subtree:true, attributes:true, attributeFilter:[
       'data-server-message-id','data-message-id','data-msg-id','data-msgid','data-client-message-id',
       'data-status','data-send-status','data-message-status','data-sticker-name','data-emoji-name',
       'data-message-type','data-direction','data-chat-id','data-conversation-id','data-is-self','data-owner','data-self',
-      'alt','aria-label','aria-hidden','hidden','class'
+      'alt','title','src','aria-label','aria-hidden','hidden','class'
     ]});
   };
   state.dispose = () => {
@@ -404,15 +457,41 @@ _INSTALL_WATCH = r"""({token, name, panel}) => {
   return {installed:true};
 }"""
 
-_READ_WATCH = r"""({token, includePending=false}) => {
+_READ_WATCH = r"""({token, includePending=false, network=null}) => {
   const state = window.__sparkStickerWatch;
   if (state?.token !== token) return includePending ? {reason:'list_replaced'} : false;
   const verdict = state.scan(includePending);
+  const ack = network?.receipt;
+  let status = network?.status;
+  // A positive response is primary evidence even when the virtual list was
+  // replaced. Never let it override a conflicting ID, thread or failed row.
+  if (state.active && !state.blocked && ack) {
+    const linked = state.current.filter(r => r.client === ack.client || r.id === ack.id);
+    if ((ack.started && ack.started < state.clickedAt) ||
+        (state.thread && ack.thread && ack.thread !== state.thread) ||
+        state.before.has('id:' + ack.id) || state.before.has('local:' + ack.client) ||
+        (state.id && state.id !== ack.id) || (state.client && state.client !== ack.client) ||
+        linked.some(r => r.failed || r.conflict || (r.client && r.client !== ack.client) ||
+                    (r.id && r.id !== ack.id) || r.mismatch)) {
+      state.blocked = 'ambiguous_media';
+      state.conflict = 'ack_conflict';
+      status = 'conflict';
+    } else if (ack.named || linked.some(r => r.self && r.exact && r.client === ack.client)) {
+      status = 'confirmed';
+      verdict.result = {source:'sticker_ack', reason:'platform_confirmed', messageId:ack.id};
+    } else {
+      status = 'unnamed';
+    }
+  }
+  if (status === 'conflict' || status === 'invalid' || status === 'request') {
+    verdict.result = false;
+    verdict.reason = 'ambiguous_media';
+  }
   // Permanent vetoes cannot recover; only a correlated overlap keeps polling.
   if (!verdict.result && !includePending && !state.blocked) return false;
   const diagnostics = {
     sticker_peak:state.peak, sticker_last:state.last, sticker_states:state.states,
-    sticker_conflict:state.conflict
+    sticker_conflict:state.conflict, sticker_stats:state.stats, sticker_ack:status
   };
   if (state.peak) diagnostics.sticker_exact = state.exact;
   if (!state.peak && state.active) {
@@ -518,8 +597,18 @@ async def _find_item(panel, name: str):
     return None
 
 
-async def _confirm(page, timeout: int, token: str):
+async def _confirm(page, timeout: int, token: str, monitor):
     try:
+        if monitor is not None and monitor.status != "unavailable":
+            # Both sources share one time budget. A response may precede Enter.
+            # Read the live watcher each poll so a later DOM veto always wins.
+            async with asyncio.timeout(timeout / 1000):
+                while True:
+                    snapshot = monitor.snapshot()
+                    value = await page.evaluate(_READ_WATCH, {"token": token, "network": snapshot})
+                    if value and snapshot == monitor.snapshot():
+                        return value
+                    await asyncio.sleep(0.2)
         handle = await page.wait_for_function(_READ_WATCH, arg={"token": token}, polling=200, timeout=timeout)
         value = handle
         json_value = getattr(handle, 'json_value', None)
@@ -538,7 +627,7 @@ async def _confirm(page, timeout: int, token: str):
     raise NativeStickerSubmissionError("原生续火花已进入发送步骤，但页面未返回有效确认")
 
 
-async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *, on_submitted=None, timeout: int = 45_000) -> NativeStickerSendResult:
+async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *, on_submitted=None, timeout: int = 45_000, network_monitor=None) -> NativeStickerSendResult:
     """Select the named native sticker and send it through the web composer."""
     name = str(sticker_name or '').strip()
     if not name:
@@ -565,7 +654,7 @@ async def send_douyin_sticker(page, sticker_name: str = DOUYIN_SPARK_STICKER, *,
                 raise ValueError("invalid chat snapshot")
         except Exception as error:
             raise NativeStickerPreparationError("无法确认表情或聊天列表已就绪，尚未发送") from error
-        return await _submit_once(page, item, on_submitted, timeout, token)
+        return await _submit_once(page, item, on_submitted, timeout, token, network_monitor)
     finally:
         try:
             await asyncio.wait_for(page.evaluate(_DISPOSE_WATCH, token), 1)
@@ -591,7 +680,7 @@ async def _interrupted_receipt(page, token, error):
     return None
 
 
-async def _submit_once(page, item, on_submitted, timeout, token):
+async def _submit_once(page, item, on_submitted, timeout, token, monitor):
     if on_submitted is not None:
         try:
             result = on_submitted()
@@ -599,6 +688,8 @@ async def _submit_once(page, item, on_submitted, timeout, token):
                 await result
         except Exception as error:
             raise NativeStickerPreparationError("发送前安全记录失败，本次未执行发送") from error
+    if monitor is not None:
+        monitor.arm(page)
     try:
         await item.click(timeout=3000)
     except Exception as error:
@@ -621,20 +712,21 @@ async def _submit_once(page, item, on_submitted, timeout, token):
     except Exception:
         pass
     try:
-        evidence = await _confirm(page, timeout, token)
+        evidence = await _confirm(page, timeout, token, monitor)
     except NativeStickerSubmissionError as error:
         # A late DOM update can arrive between Playwright's timeout and cleanup.
         # Preserve a unique pending ID for a read-only check, never retry the click.
         try:
             evidence = await asyncio.wait_for(
-                page.evaluate(_READ_WATCH, {"token": token, "includePending": True}),
+                page.evaluate(_READ_WATCH, {"token": token, "includePending": True,
+                                            "network": monitor.snapshot() if monitor else None}),
                 timeout=1,
             )
         except Exception:
             raise error
         if isinstance(evidence, dict) and evidence.get("source") == "dom" and not evidence.get("messageId"):
             raise error
-    if not isinstance(evidence, dict) or evidence.get("source") != "dom":
+    if not isinstance(evidence, dict) or evidence.get("source") not in ("dom", "sticker_ack"):
         uncertain = NativeStickerSubmissionError("表情已提交，缺少可唯一确认的发送回执，请先核对聊天记录")
         if isinstance(evidence, dict):
             uncertain.diagnostics = evidence.get("diagnostics") or {}
@@ -646,4 +738,5 @@ async def _submit_once(page, item, on_submitted, timeout, token):
     return NativeStickerSendResult(
         True, not evidence.get("pending"), str(evidence.get("reason") or "new_outgoing_sticker"),
         str(evidence.get("messageId") or "") or None, evidence.get("diagnostics") or {},
+        "sticker_ack" if evidence.get("source") == "sticker_ack" else "native_sticker",
     )

@@ -17,6 +17,7 @@
 .daily-main-number small { font-size:12px; color:var(--ink-soft); }
 .daily-progress { display:flex; height:7px; gap:3px; border-radius:99px; overflow:hidden; background:var(--surface-soft); }
 .daily-progress>span { border-radius:99px; min-width:4px; transition:flex 400ms var(--ui-ease); }
+.daily-progress .is-acknowledged { background:var(--green-bright); }
 .daily-progress .is-success { background:var(--orange); }.daily-progress .is-running { background:var(--state-warning); }.daily-progress .is-unconfirmed { background:var(--ink-soft); }.daily-progress .is-failed { background:var(--state-danger); }.daily-progress .is-other { background:var(--ink-muted); }
 .daily-statuses { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-top:22px; }
 .daily-stat { display:grid; gap:10px; border-radius:10px; text-decoration:none; color:var(--ink-dark); transition:transform 180ms var(--ui-ease); }

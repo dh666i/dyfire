@@ -301,7 +301,7 @@ def build_studio_router(engine, auth, cipher):
         from spark_console.web.app import run_view_status, run_guidance, shanghai_time, RUN_STAGE_LABELS
         from spark_console.run_attempts import for_runs as attempts_for_runs
         from spark_console.run_diagnostics import support_id
-        from spark_console.run_events import for_runs as events_for_runs
+        from spark_console.run_events import for_runs as events_for_runs, is_checked, owner_checked
         with session_scope(engine) as db:
             user,_ = auth.current(request,db)
             criteria=[SparkTask.owner_user_id==user.id]
@@ -325,7 +325,11 @@ def build_studio_router(engine, auth, cipher):
             if status:
                 if status == 'other':
                     criteria.append(TaskRun.status.not_in(('success','failed','submitted_unconfirmed','running')))
-                elif status not in ('success','failed','submitted_unconfirmed','running','skipped','retrying'):
+                elif status == 'acknowledged':
+                    criteria.append(owner_checked())
+                elif status == 'submitted_unconfirmed':
+                    criteria.extend((TaskRun.status == status, ~owner_checked()))
+                elif status not in ('success','failed','running','skipped','retrying'):
                     raise HTTPException(400,'记录状态无效')
                 else:
                     criteria.append(TaskRun.status==status)
@@ -340,10 +344,12 @@ def build_studio_router(engine, auth, cipher):
                     [task.id for run, task in rows if run.receipt_json]))).all())
             def proof(run, task):
                 identifier = _receipt_id(run, task, bindings.get(task.id))
-                marked = next((event.event for event in reversed(events.get(run.id, []))
-                               if event.event in ('owner_checked','owner_unchecked')), None)
-                return {'can_reconcile': bool(identifier and run.status == 'submitted_unconfirmed'),
-                        'acknowledged': marked == 'owner_checked',
+                marked = is_checked(run, events.get(run.id, []))
+                return {'can_reconcile': bool(identifier and run.status == 'submitted_unconfirmed' and not marked),
+                        'acknowledged': marked,
+                        'label': '本人已确认' if marked else run_view_status(run)['label'],
+                        'error': None if marked else run.error_summary,
+                        'guidance': None if marked else run_guidance(run),
                         'evidence': ('message_id' if identifier else 'page' if run.receipt_json else 'legacy')
                                     if run.status == 'success' else None}
             def timeline_for(run):
@@ -352,11 +358,11 @@ def build_studio_router(engine, auth, cipher):
                     'occurred_at': shanghai_time(event.occurred_at),
                     'detail': event.detail} for event in events.get(run.id, []) if event.event != 'diagnostic']
             return {'total':total,'page':page,'pages':pages,'items':[{'id':run.id,'taskId':task.id,'accountId':task.douyin_account_id,'name':task.target_name,
-                'time':shanghai_time(run.scheduled_for),'status':run.status,'label':run_view_status(run)['label'],
-                'stage':RUN_STAGE_LABELS.get(run.stage,run.stage),'guidance':run_guidance(run),
+                'time':shanghai_time(run.scheduled_for),'status':run.status,
+                'stage':RUN_STAGE_LABELS.get(run.stage,run.stage),
                 'reconciled':run.status=='success' and run.stage=='reconciled', **proof(run, task),
                 'retry_at':shanghai_time(run.retry_after) if run.status=='retrying' and run.retry_after else None,
-                'error':run.error_summary,'error_code':run.error_code,'support_id':support_id(run),'kind':'续火花表情' if task.message_kind=='douyin_sticker' else '文字消息',
+                'error_code':run.error_code,'support_id':support_id(run),'kind':'续火花表情' if task.message_kind=='douyin_sticker' else '文字消息',
                 'attempts':[{'number': attempt.number, 'status': attempt.status,
                     'stage': RUN_STAGE_LABELS.get(attempt.stage, attempt.stage), 'reason': attempt.reason,
                     'started_at': shanghai_time(attempt.started_at),

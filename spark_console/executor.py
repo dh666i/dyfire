@@ -349,10 +349,13 @@ class DouyinExecutor:
                     raise
                 stage = ExecutionStage.SENDING
                 if message_kind == "douyin_sticker":
+                    from core.sticker_ack import StickerAckMonitor
+                    delivery_monitor = StickerAckMonitor(message or DOUYIN_SPARK_STICKER)
                     try:
                         sticker_result = await send_douyin_sticker(
                             page,
                             message or DOUYIN_SPARK_STICKER,
+                            network_monitor=delivery_monitor,
                             on_submitted=on_submitted,
                             timeout=45000,
                         )
@@ -387,7 +390,7 @@ class DouyinExecutor:
                     message_submitted = sticker_result.submitted
                     delivery_confirmed = sticker_result.confirmed
                     self._diagnostics.update(sticker_diagnostics(sticker_result.diagnostics))
-                    receipt = {"source": "native_sticker", "reason": sticker_result.reason,
+                    receipt = {"source": sticker_result.source, "reason": sticker_result.reason,
                                "message_id": sticker_result.message_id, "confirmed": delivery_confirmed}
                     if on_receipt is not None and (receipt["message_id"] or delivery_confirmed):
                         value = on_receipt(receipt)

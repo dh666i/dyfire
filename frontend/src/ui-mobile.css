@@ -27,8 +27,13 @@
   .fire-main .admin-segment { --rs-h:50px !important; min-height:50px; }
   .fire-main .admin-segment .rubber-segment__item { height:44px; min-height:44px; }
   .fire-main .admin-segment .rubber-segment__content { line-height:1.25; }
-  .fire-main .runs-toolbar>.admin-segment { width:100%; }
-  .fire-main .runs-toolbar>.admin-segment .rubber-segment__item { min-width:44px; padding-inline:6px; }
+  .fire-main .runs-toolbar .runs-filter-scroll { width:100%; }
+  html .fire-main .route-view[data-page="/runs"] .runs-summary.has-owner-check {
+    display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px;
+  }
+  .fire-main .runs-summary.has-owner-check>.muted-copy { display:none; }
+  html .fire-main .runs-summary.has-owner-check .runs-summary-item { flex-direction:column; gap:3px; }
+  .fire-main .runs-toolbar .admin-segment .rubber-segment__item { min-width:44px; padding-inline:7px; }
   .drawer .workspace-tabs button { min-height:44px; }
   .drawer .drawer-head>div { min-width:0; flex:1; }
   .drawer .drawer-head h2 { min-width:0; overflow-wrap:anywhere; }

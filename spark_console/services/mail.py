@@ -168,6 +168,7 @@ def collect(db,config,now,cipher):
                         if incident.alert_delivery_id is None:
                             incident.alert_delivery_id=delivery.id;incident.alert_queued_at=now
         if 'task_failed' in config['events']:
+            from spark_console.run_events import owner_checked
             failure_since = now - timedelta(hours=24)
             failed = db.execute(
                 select(TaskRun, SparkTask)
@@ -175,6 +176,7 @@ def collect(db,config,now,cipher):
                 .where(
                     SparkTask.owner_user_id == user.id,
                     TaskRun.scheduled_for >= failure_since,
+                    ~owner_checked(),
                     (TaskRun.status == 'submitted_unconfirmed') |
                     ((TaskRun.status.in_(('failed', 'skipped'))) &
                      (TaskRun.finished_at <= now-timedelta(minutes=10)) &
@@ -183,13 +185,6 @@ def collect(db,config,now,cipher):
                 .order_by(TaskRun.scheduled_for.desc(), TaskRun.id.desc())
                 .limit(20)
             ).all()
-            if failed:
-                from spark_console.models import TaskRunEvent
-                marks = dict(db.execute(select(TaskRunEvent.run_id,TaskRunEvent.event)
-                    .where(TaskRunEvent.run_id.in_([r.id for r,_ in failed]),
-                           TaskRunEvent.event.in_(('owner_checked','owner_unchecked')))
-                    .order_by(TaskRunEvent.sequence)).all())
-                failed = [(r,t) for r,t in failed if marks.get(r.id) != 'owner_checked']
             if failed:
                 digest = hashlib.sha256('|'.join(sorted(run.id for run, _task in failed)).encode()).hexdigest()[:16]
                 names = '、'.join(dict.fromkeys(task.target_name for _run, task in failed))

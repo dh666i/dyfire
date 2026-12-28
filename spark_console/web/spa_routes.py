@@ -58,7 +58,7 @@ from spark_console.services.mail import load_config as load_mail_config, queue_h
 from spark_console.run_diagnostics import support_id, bundle as diagnostic_bundle
 from spark_console.today_sends import board as today_send_board
 from spark_console.run_attempts import for_runs as attempts_for_runs
-from spark_console.run_events import for_runs as events_for_runs
+from spark_console.run_events import for_runs as events_for_runs, is_checked, owner_checked
 from spark_console.web.app import run_view_status, run_guidance, shanghai_time, RUN_STAGE_LABELS
 
 
@@ -110,13 +110,13 @@ def _today_runs(db, owner_id, start, *, task_ids=None, for_home=False):
     if task_ids is not None:
         ranked = ranked.where(TaskRun.task_id.in_(task_ids))
     latest = ranked.subquery()
-    query = select(SparkTask,TaskRun).outerjoin(latest,
+    query = select(SparkTask,TaskRun,owner_checked()).outerjoin(latest,
         (latest.c.task_id==SparkTask.id)&(latest.c.position==1)
     ).outerjoin(TaskRun,TaskRun.id==latest.c.run_id).where(SparkTask.owner_user_id==owner_id)
     if task_ids is not None:
         query = query.where(SparkTask.id.in_(task_ids))
     if for_home:
-        priority=case((TaskRun.status=='submitted_unconfirmed',0),
+        priority=case((owner_checked(),5),(TaskRun.status=='submitted_unconfirmed',0),
             (TaskRun.error_code.in_(('account_verification_required','cookie_invalid','credential_invalid','target_ambiguous')),0),
             (TaskRun.status=='failed',1),(TaskRun.status=='retrying',2),(TaskRun.status=='running',3),
             (TaskRun.id.is_(None) & (SparkTask.next_run_at < start+timedelta(days=1)),4),else_=5)
@@ -125,10 +125,11 @@ def _today_runs(db, owner_id, start, *, task_ids=None, for_home=False):
     return db.execute(query).all()
 
 
-def _today_run(run):
+def _today_run(run, checked=False):
     if run is None:
         return None
-    return {'id':run.id,'status':run.status,'label':run_view_status(run)['label'],
+    return {'id':run.id,'status':run.status,'acknowledged':bool(checked),
+            'label':'本人已确认' if checked else run_view_status(run)['label'],
             'error_code':run.error_code,'time':shanghai_time(run.scheduled_for),
             'reconciled':run.stage=='reconciled' and run.status=='success',
             'retry_at':_date_value(_aware(run.retry_after)) if run.status=='retrying' else None}
@@ -277,9 +278,11 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             ).all()
             daily_counts = None
             if len(runs) == 80:
+                daily = (select(case((owner_checked(), 'acknowledged'), else_=TaskRun.status)
+                                .label('result')).select_from(TaskRun).join(SparkTask)
+                         .where(*today_criteria).subquery())
                 daily_counts = dict(db.execute(
-                    select(TaskRun.status, func.count()).join(SparkTask)
-                    .where(*today_criteria).group_by(TaskRun.status)
+                    select(daily.c.result, func.count()).group_by(daily.c.result)
                 ).all())
             recent_run_rows = db.execute(
                 select(TaskRun, SparkTask)
@@ -293,6 +296,15 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             ).all()
             bootstrap_event_ids = [r.id for r in runs] + [r.id for r, _task in recent_run_rows]
             bootstrap_events = events_for_runs(db, bootstrap_event_ids)
+
+            def checked(run):
+                return is_checked(run, bootstrap_events.get(run.id, []))
+
+            def display(run):
+                if checked(run):
+                    return {'acknowledged': True, 'label': '本人已确认', 'error': None, 'guidance': None}
+                return {'acknowledged': False, 'label': run_view_status(run)["label"],
+                        'error': run.error_summary, 'guidance': run_guidance(run)}
 
             def timeline_for(run):
                 return [{
@@ -372,14 +384,14 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             task_rows = _task_payload(db, tasks)
             home_pairs = _today_runs(db,user.id,today_start,for_home=True)
             details = {row['id']:row for row in task_rows}
-            missing = [task for task,_ in home_pairs if task.id not in details]
+            missing = [task for task,_,_ in home_pairs if task.id not in details]
             if missing:
                 details.update((row['id'],row) for row in _task_payload(db,missing))
-            latest = {task.id:_today_run(run) for task,run in home_pairs}
-            home_rows = [{**details[task.id], 'today_run':latest[task.id]} for task,_ in home_pairs]
-            latest.update({r.task_id:_today_run(r) for r in reversed(runs)})
+            latest = {task.id:_today_run(run,mark) for task,run,mark in home_pairs}
+            home_rows = [{**details[task.id], 'today_run':latest[task.id]} for task,_,_ in home_pairs]
+            latest.update({r.task_id:_today_run(r,checked(r)) for r in reversed(runs)})
             if len(runs) == 80:
-                latest.update({t.id:_today_run(r) for t,r in _today_runs(db,user.id,today_start,task_ids=[t.id for t in tasks])})
+                latest.update({t.id:_today_run(r,mark) for t,r,mark in _today_runs(db,user.id,today_start,task_ids=[t.id for t in tasks])})
             for row in task_rows:
                 row["today_run"] = latest.get(row["id"])
                 row["status"] = (row["today_run"] or {}).get("status", "scheduled")
@@ -421,11 +433,9 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                         "taskId": r.task_id,
                         "support_id": support_id(r),
                         "status": r.status,
-                        "label": run_view_status(r)["label"],
+                        **display(r),
                         "stage": RUN_STAGE_LABELS.get(r.stage, r.stage),
                         "time": shanghai_time(r.scheduled_for),
-                        "error": r.error_summary,
-                        "guidance": run_guidance(r),
                         "timeline": timeline_for(r),
                     }
                     for r in runs
@@ -436,11 +446,9 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
                         "name": task.target_name,
                         "support_id": support_id(r),
                         "status": r.status,
-                        "label": run_view_status(r)["label"],
+                        **display(r),
                         "stage": RUN_STAGE_LABELS.get(r.stage, r.stage),
                         "time": shanghai_time(r.scheduled_for),
-                        "error": r.error_summary,
-                        "guidance": run_guidance(r),
                         "timeline": timeline_for(r),
                     }
                     for r, task in recent_run_rows
@@ -556,7 +564,7 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             ).all()
             rows = _task_payload(db, tasks)
             midnight = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=0,minute=0,second=0,microsecond=0)
-            latest = {task.id:_today_run(run) for task,run in _today_runs(db,user.id,midnight.astimezone(timezone.utc),
+            latest = {task.id:_today_run(run,mark) for task,run,mark in _today_runs(db,user.id,midnight.astimezone(timezone.utc),
                 task_ids=[t.id for t in tasks])} if tasks else {}
             for row in rows:
                 row["today_run"] = latest.get(row["id"])
@@ -935,7 +943,7 @@ def build_spa_router(engine, auth: WebAuth, settings=None, cipher=None):
             account_alerts = [{"id": account.id, "name": account.display_name, "owner_id": account.owner_user_id, "owner": owner_username or "—",
                 "state": account.validation_state, "label": alert_health.get(account.id, {}).get("label", "需要复核")} for account, owner_username in account_rows]
             failures = db.execute(select(TaskRun, SparkTask, User).join(SparkTask, SparkTask.id == TaskRun.task_id)
-                .join(User, User.id == SparkTask.owner_user_id).where(delivery_result(), TaskRun.status.in_(["failed", "submitted_unconfirmed"]), TaskRun.scheduled_for >= now - timedelta(days=7))
+                .join(User, User.id == SparkTask.owner_user_id).where(delivery_result(), ~owner_checked(), TaskRun.status.in_(["failed", "submitted_unconfirmed"]), TaskRun.scheduled_for >= now - timedelta(days=7))
                 .order_by(TaskRun.scheduled_for.desc()).limit(20)).all()
             expiring = overview_expiring_users(db, limit=20)
             from spark_console.delivery_health import summary

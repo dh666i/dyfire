@@ -444,5 +444,63 @@ class MessageNetworkAckTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class StickerAckTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sticker_observer_pairs_exact_request_and_positive_receipt(self):
+        from core.sticker_ack import StickerAckMonitor
+        page = FakeDeliveryPage()
+        monitor = StickerAckMonitor('续火花')
+        monitor.arm(page)
+        body = json.dumps({'sticker': {'name': '续火花'}}, ensure_ascii=False)
+        request = _protobuf_bytes(8, _protobuf_bytes(100,
+                    _protobuf_bytes(4, body) + _protobuf_bytes(8, 'client-1')))
+        response = FakeResponse(request, _send_response())
+        response.request.url = response.url
+        page.listeners['response'][0](response)
+        self.assertEqual(monitor.status, 'none')  # response to a pre-checkpoint request
+        page.listeners['request'][0](response.request)
+        old = FakeResponse(request, _send_response())
+        page.listeners['response'][0](old)
+        self.assertEqual(monitor.status, 'request')
+        page.listeners['response'][0](response)
+        await asyncio.sleep(0)
+        self.assertEqual(monitor.snapshot()['receipt']['id'], '123456')
+        self.assertEqual(monitor.status, 'matched')
+        page.listeners['request'][0](response.request)
+        self.assertEqual(monitor.status, 'conflict')
+        self.assertIsNone(monitor.snapshot()['receipt'])
+        monitor.detach()
+        self.assertFalse(any(page.listeners.values()))
+
+    async def test_sticker_observer_never_confirms_text_or_an_unrelated_receipt(self):
+        from core.sticker_ack import StickerAckMonitor
+        payload = {'client_msg_id': 'client-1', 'sticker_name': '续火花'}
+        ok = {'code': 0, 'client_msg_id': 'client-1', 'server_msg_id': 'server'}
+        for request, body, expected in [
+            (_send_request('续火花'), _send_response(), 'untyped'),
+            (dict(payload, type='text'), ok, 'unmatched'),
+            (dict(payload, sticker_name='其他'), ok, 'unmatched'),
+            (dict(payload, client_id='another'), ok, 'no_client'),
+            (b'', ok, 'unsupported'),
+            (payload, dict(ok, success=False), 'invalid'),
+            (payload, dict(ok, message_id='another'), 'invalid'),
+            (payload, dict(ok, client_msg_id='another'), 'invalid'),
+            (payload, dict(ok, server_msg_id=0), 'invalid'),
+            (payload, {}, 'invalid'), (payload, b'', 'invalid'),
+            (payload, _send_response(error_code=2), 'invalid'),
+            (payload, _send_response(client_id='different'), 'invalid'),
+            (payload, ok, 'matched'),
+        ]:
+            page = FakeDeliveryPage()
+            monitor = StickerAckMonitor('续火花')
+            monitor.arm(page)
+            response = FakeResponse(request, body)
+            response.request.url = response.url
+            page.listeners['request'][0](response.request)
+            page.listeners['response'][0](response)
+            await asyncio.sleep(0)
+            self.assertEqual(monitor.status, expected)
+            monitor.detach()
+
+
 if __name__ == "__main__":
     unittest.main()

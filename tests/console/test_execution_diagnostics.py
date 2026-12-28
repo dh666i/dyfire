@@ -63,3 +63,15 @@ def test_classified_sticker_counts_are_bounded_and_fit_conflict_events():
     for invalid in [True, 1.5, 'private', [], {}, -1, 100]:
         assert decode(encode({'sticker_exact':invalid})) == {}
     assert decode(encode({'sticker_exact':0})) == {'sticker_exact':0}
+
+
+def test_multi_reason_sticker_diagnostics_fit_complete_event():
+    from spark_console.execution_diagnostics import _STATS, _FLAGS
+    facts = dict(sticker_peak=99, sticker_last=99, sticker_raw=99, sticker_exact=99,
+                 sticker_ack='unavailable', sticker_conflict='multiple_clients',
+                 sticker_states=['conflict'] * 4, sticker_filter='anchor_missing',
+                 sticker_stats=dict.fromkeys(_STATS, 99), **dict.fromkeys(_FLAGS, True))
+    encoded = encode(facts)
+    assert len(encoded) <= 240 and decode(encoded) == facts
+    assert decode(encode({'sticker_ack': 'private', 'sticker_stats': {'private': 1, 'self': True}})) == {}
+    assert decode('{"v1": [1]}') == {}

@@ -32,13 +32,21 @@ _FLAGS = (
 _CONFLICTS = {
     'same_client', 'multiple_ids', 'multiple_clients', 'unlinked', 'id_changed',
     'client_changed', 'failed_row', 'content_changed', 'thread_changed', 'tail_changed',
-    'baseline_id',
+    'baseline_id', 'ack_conflict',
 }
 _STATES = {'waiting', 'overlap', 'pending', 'settling', 'stable', 'conflict'}
 _FILTERS = {
     'unchanged', 'same_history', 'no_row', 'other_type', 'other_chat', 'direction', 'hidden',
     'image', 'image_no_id', 'not_sticker', 'anchor_missing', 'anchor_no_id',
 }
+
+
+_ACKS = {'unavailable', 'none', 'request', 'unmatched', 'invalid', 'conflict',
+         'matched', 'confirmed', 'unnamed', 'unreadable', 'untyped', 'unsupported', 'no_client'}
+# Wire order for compact event v1. Append only. All values are bounded counts.
+_STATS = ('no_row', 'other_type', 'other_chat', 'direction', 'hidden', 'image',
+          'image_no_id', 'not_sticker', 'self', 'server', 'client', 'sent',
+          'sending', 'failed', 'wrapper', 'label', 'generic', 'mismatch', 'asset')
 
 
 def sticker_diagnostics(value):
@@ -64,32 +72,57 @@ def sticker_diagnostics(value):
     reason = value.get('sticker_filter')
     if isinstance(reason, str) and reason in _FILTERS:
         result['sticker_filter'] = reason
+    ack = value.get('sticker_ack')
+    if isinstance(ack, str) and ack in _ACKS:
+        result['sticker_ack'] = ack
+    stats = value.get('sticker_stats')
+    if isinstance(stats, dict):
+        counts = {k: stats[k] for k in _STATS if type(stats.get(k)) is int and 0 < stats[k] <= 99}
+        if counts:
+            result['sticker_stats'] = counts
     return result
 
 
-def encode(value):
+def _clean(value):
     # TaskRunEvent.detail is 240 characters. Never let a partial JSON object
     # reach the timeline, even when reading old or malformed diagnostics.
     if not isinstance(value, dict):
-        return '{}'
+        return {}
     data = sticker_diagnostics(value)
     for key in _FLAGS:
         if type(value.get(key)) is bool:
             data[key] = value[key]
-    # Drop optional pre-filter telemetry first if an event is crowded.
-    for key in ('sticker_exact', 'sticker_raw', 'sticker_filter'):
-        if key in data:
-            data[key] = data.pop(key)
-    encoded = json.dumps(data, separators=(',', ':'))
-    while len(encoded) > 240:
-        data.popitem()
-        encoded = json.dumps(data, separators=(',', ':'))
-    return encoded
+    return data
+
+
+_FIELDS = ('sticker_peak', 'sticker_last', 'sticker_exact', 'sticker_raw',
+           'sticker_conflict', 'sticker_filter', 'sticker_states', 'sticker_ack')
+
+
+def encode(value):
+    data = _clean(value)
+    plain = json.dumps(data, separators=(',', ':'))
+    if len(plain) <= 240:
+        return plain
+    # Preserve all counters and both true/false flags within the event limit.
+    flags = ''.join('1' if data.get(k) else '0' if k in data else '-' for k in _FLAGS)
+    counts = ''.join(f"{data.get('sticker_stats', {}).get(k, 0):02}" for k in _STATS)
+    return json.dumps({'v1': [data.get(k) for k in _FIELDS] + [flags, counts]}, separators=(',', ':'))
 
 
 def decode(raw):
     try:
-        value=json.loads(raw or '{}')
-        return json.loads(encode(value)) if isinstance(value,dict) else {}
-    except (ValueError,TypeError):
+        value = json.loads(raw or '{}')
+        if isinstance(value, dict) and 'v1' in value:
+            items = value['v1']
+            if not isinstance(items, list) or len(items) != len(_FIELDS) + 2:
+                return {}
+            flags, counts = items[-2:]
+            if not isinstance(flags, str) or not isinstance(counts, str):
+                return {}
+            value = dict(zip(_FIELDS, items))
+            value.update({k: v == '1' for k, v in zip(_FLAGS, flags) if v in '01'})
+            value['sticker_stats'] = {k: int(counts[i*2:i*2+2]) for i, k in enumerate(_STATS)}
+        return _clean(value)
+    except (ValueError, TypeError):
         return {}

@@ -47,12 +47,16 @@ def test_customer_options_and_owner_review(browser_site, browser_store, width, t
         page.get_by_role('button',name='我已在聊天中确认发出').click()
         expect(page.get_by_role('button',name='撤销本人确认')).to_be_visible()
         expect(page.locator('.run-notice-focus b')).to_have_text('这次执行 · 本人已确认')
+        expect(page.locator('.runs-summary .warn b')).to_have_text('0')
+        expect(page.locator('.runs-summary .good').last).to_have_text('1 本人已确认')
+        expect(page.get_by_role('radio', name='本人已确认')).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+2')
         page.screenshot(path=out/f'review-{width}.png')
         page.reload()
         page.get_by_role('button',name='撤销本人确认').click()
         expect(page.get_by_role('button',name='我已在聊天中确认发出')).to_be_visible()
         expect(page.locator('.run-notice-focus b')).to_have_text('这次执行 · 待核实')
+        expect(page.locator('.runs-summary .warn b')).to_have_text('1')
         assert not errors
     finally:
         context.close()

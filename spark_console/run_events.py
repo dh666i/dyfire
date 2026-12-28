@@ -1,9 +1,25 @@
 """Small persistence helper for the user-facing execution timeline."""
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import object_session
 
-from spark_console.models import TaskRunEvent, utc_now
+from spark_console.models import TaskRun, TaskRunEvent, utc_now
+
+_CHECK_EVENTS = ('owner_checked', 'owner_unchecked')
+
+
+def owner_checked():
+    """Owner's latest decision for this run. Keep delivery metrics untouched."""
+    last = (select(TaskRunEvent.event)
+            .where(TaskRunEvent.run_id == TaskRun.id, TaskRunEvent.event.in_(_CHECK_EVENTS))
+            .order_by(TaskRunEvent.sequence.desc()).limit(1).correlate(TaskRun).scalar_subquery())
+    return and_(TaskRun.status == 'submitted_unconfirmed', func.coalesce(last, '') == 'owner_checked')
+
+
+def is_checked(run, events):
+    return run.status == 'submitted_unconfirmed' and next(
+        (e.event for e in reversed(events) if e.event in _CHECK_EVENTS), None
+    ) == 'owner_checked'
 
 
 def record(run, event: str, stage: str | None = None, detail: str | None = None, now=None):

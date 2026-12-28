@@ -754,3 +754,45 @@ def test_device_notices_are_scoped_and_respect_quiet_hours(site):
         policy.quiet_start=(hour-1)%24
         policy.quiet_end=(hour+2)%24
     assert client.get(path).json()['items']==[]
+
+
+@pytest.mark.parametrize("size", [1, 82])
+def test_owner_check_is_consistent_across_views_and_reversible(site, size):
+    from spark_console.models import SparkTask, TaskRun
+    from spark_console.today_sends import day_bounds
+    from spark_console.web.inbox import entries
+
+    client, (owned, _) = site
+    start, _ = day_bounds()
+    with session_scope(client.app.state.engine) as db:
+        owner = db.get(DouyinAccount, owned).owner_user_id
+        task = SparkTask(owner_user_id=owner, douyin_account_id=owned, target_name='fixture',
+                         send_time='09:30', message_template='hi')
+        db.add(task)
+        db.flush()
+        for i in range(size):
+            db.add(TaskRun(id=f'case-{i}', task_id=task.id, scheduled_for=start+timedelta(seconds=i),
+                           status='submitted_unconfirmed' if i == size-1 else 'success', stage='submitted'))
+    rid = f'case-{size-1}'
+    csrf = client.get('/api/app/bootstrap').json()['csrf']
+    for checked in (True, False):
+        assert client.post(f'/api/runs/{rid}/acknowledge',
+                           json={'csrf_token': csrf, 'confirmed': checked}).is_success
+        data = client.get('/api/app/bootstrap').json()
+        paged = client.get('/api/app/tasks').json()['items'][0]
+        for today in (data['runs'][0], data['recentRuns'][0], data['home_tasks'][0]['today_run'],
+                      data['tasks'][0]['today_run'], paged['today_run']):
+            assert today['id'] == rid and today['status'] == 'submitted_unconfirmed'
+            assert today['acknowledged'] == checked
+            assert (today['label'] == '本人已确认') == checked
+        if size >= 80:
+            key = 'acknowledged' if checked else 'submitted_unconfirmed'
+            assert data['daily_run_counts'] == {'success': size-1, key: 1}
+        for key, total in [('acknowledged', int(checked)), ('submitted_unconfirmed', int(not checked)),
+                           ('success', size-1), ('other', 0)]:
+            page = client.get('/api/studio/runs', params={'status': key}).json()
+            assert page['total'] == total
+        with session_scope(client.app.state.engine) as db:
+            assert (rid in str(entries(db, owner))) == (not checked)
+            run = db.get(TaskRun, rid)
+            assert run.status == 'submitted_unconfirmed' and not run.receipt_json and not run.retry_after

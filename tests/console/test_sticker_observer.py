@@ -504,3 +504,155 @@ def test_recycled_list_does_not_hide_a_competing_tail_or_reset_the_watch():
             finally:
                 await browser.close()
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('browser_name', ['chromium', 'webkit'])
+def test_wrapped_alt_and_conflicting_sticker_evidence(browser_name):
+    async def exercise():
+        async with async_playwright() as pw:
+            engine = getattr(pw, browser_name)
+            if not Path(engine.executable_path).is_file():
+                pytest.skip('local browser unavailable')
+            browser = await engine.launch()
+            try:
+                page = await browser.new_page(offline=True)
+                wrapped = ('<div class="outgoing" data-message-id="platform" data-status="sent">'
+                           '<span title="续火花"><img alt="动态图"></span></div>')
+                for markup, expected in [
+                    (wrapped, True),
+                    (wrapped.replace('title', 'aria-label').replace('续火花', '[续火花]'), True),
+                    (wrapped.replace('动态图', '[表情]'), True),
+                    (wrapped.replace('动态图', '风景照片'), False),
+                    (wrapped.replace('续火花', '其他'), False),
+                    (wrapped.replace('sent', 'failed'), False),
+                    (wrapped.replace('sent', 'pending'), False),
+                    (wrapped.replace('sent', ''), False),
+                    (wrapped.replace('outgoing', 'incoming'), False),
+                    (wrapped.replace('platform', 'old'), False),
+                    (wrapped.replace('data-message-id="platform"', ''), False),
+                ]:
+                    await composer(page, "list.insertAdjacentHTML('beforeend', '" + markup + "');")
+                    if expected:
+                        result = await send_douyin_sticker(page, timeout=900)
+                        assert result.confirmed and result.message_id == 'platform'
+                        assert result.diagnostics['sticker_stats']['wrapper'] == 1
+                    else:
+                        with pytest.raises(NativeStickerSubmissionError):
+                            await send_douyin_sticker(page, timeout=320)
+                    assert await page.evaluate('window.actions') == ['pick', 'enter']
+                await composer(page, "list.innerHTML = '" + wrapped + "';")
+                with pytest.raises(NativeStickerSubmissionError):
+                    await send_douyin_sticker(page, timeout=320)
+                await composer(page, """
+                    list.insertAdjacentHTML('beforeend', row('data-message-id="receipt"', '照片')+
+                      row('data-message-id="peer"', '动态图').replace('outgoing','incoming'));
+                """)
+                with pytest.raises(NativeStickerSubmissionError) as error:
+                    await send_douyin_sticker(page, timeout=320)
+                counts = error.value.diagnostics['sticker_stats']
+                assert counts['not_sticker'] == counts['direction'] == counts['self'] == 1
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+def test_platform_receipt_only_after_checkpoint_and_in_matching_chat():
+    """All URLs intercepted in an offline browser. No external requests."""
+    from core.sticker_ack import StickerAckMonitor
+
+    async def exercise():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                pytest.skip('local Chromium unavailable')
+            browser = await pw.chromium.launch()
+            try:
+                page = await browser.new_page(offline=True, service_workers='block')
+                calls = []
+
+                async def mock(route):
+                    calls.append(route.request.method)
+                    await route.fulfill(status=200, headers={'Access-Control-Allow-Origin': '*'},
+                        json={'status': 'ok', 'client_msg_id': 'local', 'server_msg_id': 'server'})
+
+                await page.route('**/*', mock)
+                for thread, data, extra, expected in [
+                    ('one', 'sticker_name:"续火花"', '', True),
+                    ('one', 'sticker_name:"续火花"', 'list.innerHTML="";', True),
+                    ('other', 'sticker_name:"续火花"', '', False),
+                    ('one', 'text:"续火花"', '', False),
+                    ('one', 'sticker_name:"其他"', '', False),
+                    ('one', 'type:"sticker"', '', False),
+                    ('one', 'type:"sticker"', """list.innerHTML += row('data-client-message-id="local"');""", True),
+                    ('one', 'sticker_name:"续火花"', """list.innerHTML += row('data-message-id="server" data-status="failed"');""", False),
+                    ('one', 'sticker_name:"续火花"', """list.innerHTML += row('data-message-id="different"');""", False),
+                    ('one', 'sticker_name:"续火花"', """list.innerHTML += row('data-message-id="server"', '其他');""", False),
+                    ('one', 'sticker_name:"续火花"', """document.querySelector('#sub-app').dataset.chatId='other';""", False),
+                ]:
+                    calls.clear()
+                    await composer(page, """
+                        fetch('https://imapi.douyin.com/v1/message/send', {
+                          method:'POST', body:JSON.stringify({client_msg_id:'local',chat_id:'one',"""
+                        + data + "})});" + extra)
+                    await page.locator('#sub-app').evaluate('(el, id)=>el.dataset.chatId=id', thread)
+                    monitor = StickerAckMonitor('续火花')
+                    async def checkpoint():
+                        assert not calls and monitor.status == 'unavailable'
+                        await page.evaluate("() => window.actions.push('checkpoint')")
+                    try:
+                        if expected:
+                            result = await send_douyin_sticker(page, network_monitor=monitor,
+                                                              on_submitted=checkpoint, timeout=1100)
+                            assert result.confirmed and result.message_id == 'server'
+                            assert result.source == 'sticker_ack'
+                            assert result.diagnostics['sticker_ack'] == 'confirmed'
+                        else:
+                            with pytest.raises(NativeStickerSubmissionError):
+                                await send_douyin_sticker(page, network_monitor=monitor,
+                                                          on_submitted=checkpoint, timeout=450)
+                        assert await page.evaluate('window.actions') == ['checkpoint', 'pick', 'enter']
+                        assert calls == ['POST']
+                    finally:
+                        monitor.detach()
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
+
+
+def test_picker_artwork_is_page_local_and_requires_an_explicit_sent_row():
+    async def exercise():
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                pytest.skip('local Chromium unavailable')
+            browser = await pw.chromium.launch()
+            try:
+                page = await browser.new_page(offline=True)
+                await page.route('**/*', lambda route: route.fulfill(
+                    content_type='image/svg+xml',
+                    body='<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"/>'))
+                for status, duplicate, ok in [('sent', False, True), ('sent', True, False),
+                                               ('', False, False), ('failed', False, False)]:
+                    await composer(page, """
+                        const pic = document.querySelector('#pick img').cloneNode();
+                        const bubble = document.createElement('div');
+                        bubble.className='outgoing';
+                        bubble.dataset.messageId='platform';
+                        bubble.dataset.status='""" + status + """';
+                        bubble.appendChild(pic); list.appendChild(bubble);
+                    """)
+                    await page.evaluate("""async duplicate => {
+                        const pic = new Image();
+                        pic.alt = '动态图'; pic.src = 'https://fixture.invalid/private-icon.svg';
+                        document.querySelector('#pick').appendChild(pic);
+                        if (duplicate) document.querySelector('.emojiPanel').appendChild(pic.cloneNode());
+                        await pic.decode();
+                    }""", duplicate)
+                    if ok:
+                        result = await send_douyin_sticker(page, timeout=1100)
+                        assert result.confirmed and result.diagnostics['sticker_stats']['asset'] == 1
+                        assert 'private' not in str(result.diagnostics)
+                    else:
+                        with pytest.raises(NativeStickerSubmissionError):
+                            await send_douyin_sticker(page, timeout=360)
+            finally:
+                await browser.close()
+    asyncio.run(exercise())
